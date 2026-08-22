@@ -51,6 +51,7 @@ ENV_CLAUDE_CODE_ADAPTER = "COFFERDAM_ENABLE_CLAUDE_CODE_ADAPTER"
 ENV_CLAUDE_AGENT_SDK_ADAPTER = "COFFERDAM_ENABLE_CLAUDE_AGENT_SDK_ADAPTER"
 ENV_ACTIONS_BRIDGE_CALLER = "COFFERDAM_ENABLE_ACTIONS_BRIDGE_CALLER"
 ENV_DEVELOPMENT_PLANNER = "COFFERDAM_ENABLE_DEVELOPMENT_PLANNER"
+ENV_CLAUDE_CODE_WORKER_ADAPTER = "COFFERDAM_ENABLE_CLAUDE_CODE_WORKER_ADAPTER"
 
 #: Off, and it stays off unless somebody with access to this machine turns it
 #: on. The validation task adapter is a lifecycle exerciser for a validation
@@ -97,6 +98,25 @@ DEFAULT_ENABLE_ACTIONS_BRIDGE_CALLER = False
 #: See ``docs/M2L_CLOUD_PLANNER.md``.
 DEFAULT_ENABLE_DEVELOPMENT_PLANNER = False
 
+#: Off, and the most consequential adapter switch in the file — more so than the
+#: Claude Code one above, because this adapter gives a model a bounded shell
+#: inside an isolated worktree it may commit to.
+#:
+#: It is a **separate** switch from `enable_development_planner` on purpose, and
+#: the pair is the whole authority story: planning decides whether a remote
+#: caller may cause a billable model call, and this decides whether an
+#: *already-approved* prompt has a worker to run in at all. Neither implies the
+#: other. A host that plans and never enables this can prepare prompts and
+#: dispatch nothing; a host that enables this and never plans has a worker
+#: nothing can reach, because the only route to it requires a durable approval.
+#:
+#: Off means `build_registry` never constructs the worker adapter, so a dispatch
+#: is refused by Task Core for an adapter that does not exist rather than by a
+#: check somebody could later remove. A project must *also* list
+#: `claude-code-worker` in `task-projects.json`; this flag is necessary and not
+#: sufficient. See ``docs/M2L_CLOUD_PLANNER.md``.
+DEFAULT_ENABLE_CLAUDE_CODE_WORKER_ADAPTER = False
+
 
 @dataclass(frozen=True)
 class Config:
@@ -123,6 +143,10 @@ class Config:
     #: Server-side only, and the only switch here that authorises spending.
     #: It grants permission to *plan*: no worker, no dispatch, no approval.
     enable_development_planner: bool = DEFAULT_ENABLE_DEVELOPMENT_PLANNER
+    #: Server-side only. Independent of every field above, and of the planner
+    #: switch in particular: this one decides whether an approved prompt has a
+    #: worker to run in, and it registers no route of its own.
+    enable_claude_code_worker_adapter: bool = DEFAULT_ENABLE_CLAUDE_CODE_WORKER_ADAPTER
 
     @property
     def secrets_dir(self) -> Path:
@@ -315,6 +339,15 @@ def load_config(home: Optional[Path] = None) -> Config:
                 DEFAULT_ENABLE_DEVELOPMENT_PLANNER,
             ),
             DEFAULT_ENABLE_DEVELOPMENT_PLANNER,
+        ),
+        enable_claude_code_worker_adapter=_as_bool(
+            _pick(
+                ENV_CLAUDE_CODE_WORKER_ADAPTER,
+                overrides,
+                "enable_claude_code_worker_adapter",
+                DEFAULT_ENABLE_CLAUDE_CODE_WORKER_ADAPTER,
+            ),
+            DEFAULT_ENABLE_CLAUDE_CODE_WORKER_ADAPTER,
         ),
     )
 

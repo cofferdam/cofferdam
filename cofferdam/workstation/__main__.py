@@ -157,6 +157,18 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         ),
     )
     parser.add_argument(
+        "--enable-claude-code-worker-adapter",
+        action="store_true",
+        help=(
+            "register the Claude Code development-worker task adapter. It gives "
+            "a model an allowlisted shell inside an isolated worktree of a "
+            "project from the host's project registry, which it may commit to. "
+            "It is separate from the other Claude adapters and from the "
+            "development planner: nothing can reach it without a durable human "
+            "approval of an exact prepared prompt. Off unless this flag is given."
+        ),
+    )
+    parser.add_argument(
         "--enable-actions-bridge-caller",
         action="store_true",
         help=(
@@ -194,6 +206,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         # decision in the host's registry, not a side effect of a flag.
         config = type(config)(
             **{**config.__dict__, "enable_claude_agent_sdk_adapter": True}
+        )
+    if args.enable_claude_code_worker_adapter:
+        # Same one-directional rule. It enables no planner and no route: what it
+        # decides is whether an already-approved prompt has a worker to run in.
+        config = type(config)(
+            **{**config.__dict__, "enable_claude_code_worker_adapter": True}
         )
     if args.enable_actions_bridge_caller:
         # Same one-directional rule. This one enables no adapter: it decides
@@ -245,6 +263,20 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             "Claude through the official Agent SDK in projects listed in "
             "task-projects.json, with no shell. The Claude Code adapter is "
             "unaffected by this flag.",
+            file=sys.stderr,
+        )
+
+    if config.enable_claude_code_worker_adapter:
+        # Announced on every start, and this one says the most, because it is the
+        # only adapter here that hands a model a shell and a branch to commit on.
+        # It also says what still stands between it and a run, so that reading
+        # this line is not mistaken for "a worker can now start by itself".
+        print(
+            "[cofferdam] the Claude Code development-worker task adapter is "
+            "enabled. It runs inside an isolated worktree of a project listed in "
+            "task-projects.json, with an allowlisted shell, and may commit on its "
+            "own branch. Nothing starts one without a durable human approval of "
+            "an exact prepared prompt.",
             file=sys.stderr,
         )
 

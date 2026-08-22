@@ -492,11 +492,15 @@ class RouteInventory(unittest.TestCase):
         )
         # 80 at M2K PR8; 84 since M2M PR2 added four read-only operations
         # routes; 86 since M2M PR4 added the pending-question read and the
-        # development-request write. The number is not the assertion -- the
-        # assertion above is that exactly one *assessment* route exists and it is
-        # a GET. This total is a tripwire for an unnoticed surface change, so it
-        # moves when a reviewed PR adds routes and stays put otherwise.
-        self.assertEqual(len(routes), 86, "route count moved unexpectedly")
+        # development-request write; 87 since the M2L PR1e dispatch wiring added
+        # `POST /api/planner-requests/{planner_request_id}/dispatch` -- the one
+        # execution-authority-bearing route here, and the only addition on
+        # `require_token` rather than `require_task_caller`. The number is not the
+        # assertion -- the assertion above is that exactly one *assessment* route
+        # exists and it is a GET. This total is a tripwire for an unnoticed
+        # surface change, so it moves when a reviewed PR adds routes and stays
+        # put otherwise.
+        self.assertEqual(len(routes), 87, "route count moved unexpectedly")
 
     def test_no_evaluation_or_criteria_mutation_route_exists(self):
         for method, path in self._routes():
