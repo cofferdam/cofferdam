@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import hashlib
 import inspect
+import json
 import subprocess
 import unittest
 from pathlib import Path
@@ -631,6 +632,216 @@ class Cancellation(DispatchHarness):
     def test_the_read_model_says_whether_a_stop_button_applies(self):
         view = self.dispatch(self.approved())
         self.assertIn("cancellable", view.to_dict())
+
+
+# -- the workspace a plan was built under -------------------------------------
+
+
+class WorkspaceIdentityDecidesTheProject(DispatchHarness):
+    """The production wiring, reproduced: a recorded workspace and a real service.
+
+    This class exists because a correctly approved production dispatch was
+    refused `project_unresolved` while every test here passed. Two things had to
+    be true at once for that to happen, and no test had both:
+
+    * the planner row carried a **non-null `workspace_id`** — every fixture above
+      records ``workspace_id=None``, which skips the workspace branch of
+      ``_resolve_project`` entirely;
+    * the dispatcher held a **real `WorkspaceService`** — the object
+      ``create_app`` passes. No test had ever given this service a workspaces
+      object of any kind, so the lookup inside it had never run against anything.
+
+    So the harness below builds the real `WorkspaceService` over a real
+    `workspaces.json`, and every fixture records a real workspace id. The
+    `project_id` on the planner row is deliberately set to a *different, valid*
+    project, so a silent fallback to it cannot pass as success in either
+    direction: the happy path proves the workspace's project won, and the
+    fail-closed path proves the row's project did not rescue an unresolvable
+    workspace.
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.workspaces = self._workspace_service(
+            [
+                # Points at `beta`, while every planner row below records
+                # `project_id="alpha"`. The two must not be the same project.
+                {
+                    "workspace_id": "ws-beta",
+                    "display_name": "Beta workspace",
+                    "project_id": "beta",
+                    "enabled": True,
+                },
+                {
+                    "workspace_id": "ws-disabled",
+                    "display_name": "Turned off",
+                    "project_id": "beta",
+                    "enabled": False,
+                },
+            ]
+        )
+        self.dispatcher = WorkerDispatchService(
+            store=self.store, tasks=self.tasks, workspaces=self.workspaces
+        )
+
+    def _workspace_service(self, entries):
+        """The real service over a real file. Not a double — that is the point."""
+        from cofferdam.workstation.config import load_config
+        from cofferdam.workstation.workspace import WorkspaceService, WorkspaceStore
+
+        config = load_config(self.dir / "home")
+        config.ensure_dirs()
+        (Path(config.config_dir) / "workspaces.json").write_text(
+            json.dumps({"workspaces": entries}), encoding="utf-8"
+        )
+        store = WorkspaceStore(config)
+        self.addCleanup(store.close)
+        registry = ProjectRegistry(
+            projects=(self.project_a, self.project_b, self.project_readonly),
+            source_present=True,
+        )
+        return WorkspaceService(
+            config, store, projects=lambda: registry, tasks=self.tasks
+        )
+
+    def approved_in(self, workspace_id, *, project_id="alpha"):
+        """An approved prompt whose row names a workspace *and* a project."""
+        request_id = new_planner_request_id()
+        self.store.create_request(
+            planner_request_id=request_id, workspace_id=workspace_id,
+            project_id=project_id, user_intent="ilerleyelim", request_payload={},
+            projection_policy_id="policy_1",
+            projection_built_at="2026-08-23T00:00:00Z",
+            created_at="2026-08-23T00:00:00Z",
+        )
+        self.store.mark_running(request_id, started_at="2026-08-23T00:00:01Z")
+        self.store.record_success(
+            request_id,
+            result=PlannerResult(
+                action=ACTION_PREPARE_WORKER_PROMPT, summary="one step",
+                confidence=0.9, worker_prompt=WORKER_PROMPT,
+                decision_basis="context was sufficient",
+            ),
+            execution=ProviderExecution(provider_id="claude_code"),
+            completed_at="2026-08-23T00:00:02Z",
+        )
+        gate = self.authority.gate(request_id)
+        self.authority.approve_prepared_worker_prompt(
+            request_id, expected_subject_fingerprint=gate.subject_fingerprint,
+            provenance=self.who,
+        )
+        return request_id
+
+    # -- A: the happy path, against the shape production actually has ---------
+
+    def test_a_recorded_workspace_resolves_through_the_real_service(self):
+        """The regression. Refused `project_unresolved` before the fix."""
+        view = self.dispatch(self.approved_in("ws-beta"))
+        self.assertEqual(view.dispatch.workspace_id, "ws-beta")
+        self.assertEqual(len(self.adapter.contexts), 1)
+
+    def test_the_workspaces_project_wins_over_the_rows_project_id(self):
+        """Identity, not convenience: the row says alpha and beta is used."""
+        view = self.dispatch(self.approved_in("ws-beta", project_id="alpha"))
+        self.assertEqual(view.dispatch.project_id, "beta")
+        self.assertEqual(self.adapter.contexts[0].project_id, "beta")
+        # And the worker was pointed at beta's real root, by the registry.
+        self.assertEqual(
+            Path(self.adapter.contexts[0].project_root).resolve(),
+            self.repo_b.resolve(),
+        )
+
+    def test_the_service_is_reached_through_its_registry_property(self):
+        """A `WorkspaceService` has no `get`/`find` of its own, and must not need one."""
+        from cofferdam.workstation.workspace import WorkspaceService
+
+        self.assertFalse(hasattr(WorkspaceService, "get"))
+        self.assertFalse(hasattr(WorkspaceService, "find"))
+        self.assertIsNotNone(self.workspaces.workspaces.get("ws-beta"))
+
+    def test_a_registry_may_still_be_passed_directly(self):
+        """The other legitimate shape keeps working, unchanged."""
+        dispatcher = WorkerDispatchService(
+            store=self.store, tasks=self.tasks,
+            workspaces=self.workspaces.workspaces,
+        )
+        view = dispatcher.dispatch_approved_worker_prompt(
+            self.approved_in("ws-beta"), provenance=self.who
+        )
+        self.assertEqual(view.dispatch.project_id, "beta")
+
+    # -- B: fail closed, and never onto the row's project id ------------------
+
+    def test_a_removed_workspace_refuses_and_does_not_fall_back(self):
+        """`alpha` is a perfectly good project. It must not rescue this."""
+        request_id = self.approved_in("ws-gone", project_id="alpha")
+        with self.assertRaises(WorkerDispatchRefused) as refused:
+            self.dispatch(request_id)
+        self.assertEqual(refused.exception.reason, REFUSE_PROJECT_UNRESOLVED)
+        self.assertEqual(refused.exception.detail, "ws-gone")
+        self.assert_nothing_ran()
+        self.assertIsNone(self.store.dispatch(request_id))
+
+    def test_a_disabled_workspace_refuses(self):
+        """Rendering a stored id truthfully is a read. This is not a read."""
+        request_id = self.approved_in("ws-disabled", project_id="alpha")
+        with self.assertRaises(WorkerDispatchRefused) as refused:
+            self.dispatch(request_id)
+        self.assertEqual(refused.exception.reason, REFUSE_PROJECT_UNRESOLVED)
+        self.assert_nothing_ran()
+
+    def test_a_disabled_workspace_refuses_through_a_registry_too(self):
+        """The case that pins `get` rather than `find`.
+
+        A registry has both. `find` returns disabled entries on purpose, so that
+        a stored id can be *rendered* truthfully; resolving one for dispatch
+        would start work under an identity the operator turned off. Passing the
+        registry directly is the shape where the wrong choice would show.
+        """
+        dispatcher = WorkerDispatchService(
+            store=self.store, tasks=self.tasks,
+            workspaces=self.workspaces.workspaces,
+        )
+        self.assertIsNotNone(
+            self.workspaces.workspaces.find("ws-disabled"),
+            "find must still see it — that is what makes this test meaningful",
+        )
+        request_id = self.approved_in("ws-disabled", project_id="alpha")
+        with self.assertRaises(WorkerDispatchRefused) as refused:
+            dispatcher.dispatch_approved_worker_prompt(
+                request_id, provenance=self.who
+            )
+        self.assertEqual(refused.exception.reason, REFUSE_PROJECT_UNRESOLVED)
+        self.assert_nothing_ran()
+
+    def test_a_malformed_workspace_id_refuses(self):
+        request_id = self.approved_in("../../etc", project_id="alpha")
+        with self.assertRaises(WorkerDispatchRefused) as refused:
+            self.dispatch(request_id)
+        self.assertEqual(refused.exception.reason, REFUSE_PROJECT_UNRESOLVED)
+        self.assert_nothing_ran()
+
+    def test_the_project_permission_check_still_applies_after_a_workspace(self):
+        """Resolving through a workspace does not skip `permits(worker)`."""
+        self.workspaces = self._workspace_service(
+            [{
+                "workspace_id": "ws-readonly", "display_name": "Read only",
+                "project_id": "readonly", "enabled": True,
+            }]
+        )
+        self.dispatcher = WorkerDispatchService(
+            store=self.store, tasks=self.tasks, workspaces=self.workspaces
+        )
+        with self.assertRaises(WorkerDispatchRefused) as refused:
+            self.dispatch(self.approved_in("ws-readonly", project_id="alpha"))
+        self.assertEqual(refused.exception.reason, REFUSE_PROJECT_INELIGIBLE)
+        self.assert_nothing_ran()
+
+    def test_a_row_with_no_workspace_still_uses_its_project_id(self):
+        """The pre-existing path, unchanged: no workspace recorded, no lookup."""
+        view = self.dispatch(self.approved(project_id="alpha"))
+        self.assertEqual(view.dispatch.project_id, "alpha")
+        self.assertIsNone(view.dispatch.workspace_id)
 
 
 if __name__ == "__main__":  # pragma: no cover
