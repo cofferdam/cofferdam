@@ -676,6 +676,36 @@ _DEVELOPMENT_STATUS = {
     "planner_store_unavailable": 500,
 }
 
+#: HTTP status per worker-dispatch refusal (M2L PR1e, wired here). Closed map
+#: over `planner.dispatch.REFUSAL_REASONS`, no default leak — an unlisted code
+#: falls to 409, and a test asserts every member of that tuple is present so a
+#: new refusal reason cannot arrive as a silent 409.
+#:
+#: Only one of these is a 404, and the split is the point. "There is no such
+#: planner request" is a statement about what exists; every other refusal is a
+#: statement about *state* — the request exists, and a person has not authorised
+#: this, or has refused it, or approved a prompt that has since changed. A caller
+#: that flattened those into one code would retry the ones it must not.
+#:
+#: There is deliberately no 403 anywhere here. Authorisation for this route is
+#: the device token, checked before the handler; what these codes describe is the
+#: *human authority gate*, which is a durable fact about the planner result and
+#: not a property of the caller.
+_DISPATCH_STATUS = {
+    "planner_request_unknown": 404,
+    "planner_invocation_did_not_succeed": 409,
+    "planner_result_is_not_a_prepared_prompt": 409,
+    "prepared_prompt_missing": 409,
+    "result_schema_unsupported": 409,
+    "not_approved": 409,
+    "approval_rejected": 409,
+    "awaiting_human_confirmation": 409,
+    "approval_does_not_bind_current_prompt": 409,
+    "project_identity_missing": 409,
+    "project_unresolved": 409,
+    "project_not_eligible_for_development": 409,
+}
+
 CALLER_ACTIONS_BRIDGE = "actions_bridge"
 
 #: Caller to the ``origin`` recorded on a task it creates. Both entries are
@@ -907,6 +937,15 @@ def create_app(
                 enable_validation_adapter=config.enable_validation_task_adapter,
                 enable_claude_code_adapter=config.enable_claude_code_adapter,
                 enable_claude_agent_sdk_adapter=config.enable_claude_agent_sdk_adapter,
+                # M2L PR1e's worker, registered in the daemon rather than only in
+                # tests. `WorkerDispatchService` hands Task Core the adapter id
+                # `claude-code-worker`, and until this line existed the daemon
+                # built a registry without it — so a dispatch from a long-lived
+                # process could only ever have been refused for an adapter that
+                # was not there. Off by default, and a project must still list it.
+                enable_claude_code_worker_adapter=(
+                    config.enable_claude_code_worker_adapter
+                ),
             ),
             # The audit hook takes ids and outcome words only — see
             # store.record_task_event for why there is no content parameter.
@@ -2939,6 +2978,42 @@ def create_app(
         _operations_cache["service"] = service
         return service
 
+    def _dispatcher(*, create: bool = False) -> Any:
+        """The M2L PR1e dispatcher, built from the daemon's own long-lived parts.
+
+        Three references and nothing else — the planner store this file already
+        opens, the **long-lived** ``tasks`` service, and ``workspaces``. That
+        middle one is the whole reason this belongs here rather than in a script.
+        The Claude Code worker adapter is asynchronous after ``start()``: the
+        process and the thread that reads it are owned by the adapter instance
+        inside ``tasks``, so a short-lived process that dispatched and exited
+        would abandon the worker it started. The dispatcher must therefore be
+        constructed from the service that outlives the request, which is this one.
+
+        ``workspaces`` is passed because a planner row can carry the workspace its
+        context was built under, and that is the identity the plan belongs to —
+        see ``WorkerDispatchService._resolve_project``. Passing ``None`` would
+        silently fall back to the row's project id and could resolve a dispatch
+        against a project the plan was never made for.
+
+        Cached beside the operations service in the same dict, so both share one
+        ``PlannerStore`` and therefore one connection, one lock and one view of
+        the rows they both read.
+        """
+        found = _operations_cache.get("dispatcher")
+        if found is not None:
+            return found
+        store = _planner_store(create=create)
+        if store is None:
+            return None
+        from .planner.dispatch_service import WorkerDispatchService
+
+        service = WorkerDispatchService(
+            store=store, tasks=tasks, workspaces=workspaces
+        )
+        _operations_cache["dispatcher"] = service
+        return service
+
     def _idle_projection(project_id: str) -> Dict[str, Any]:
         """What a host with no planner history truthfully looks like."""
         from .operations import phases as _phases
@@ -3155,6 +3230,49 @@ def create_app(
     if config.enable_development_planner:
         _development_ingress()
 
+    # -- worker recovery, at start-up and in this order (M2L PR1f, wired here) -
+    #
+    # PR1f designed this and nothing ever called it. That was harmless while no
+    # long-lived process could dispatch: with no dispatch there is no worker to
+    # be interrupted, so there was never a row for it to settle. The route above
+    # ends that, and an unwired reconciler would mean a machine that lost power
+    # mid-worker came back with the task parked in `recovery_required` forever —
+    # a state Task Core's own docstring describes as *waiting for a decision*,
+    # with nothing in the process that makes it.
+    #
+    # **The ordering is load-bearing, and it is why this sits here.**
+    #
+    #   1. `TaskService.recover_after_restart()` ran during construction, near
+    #      the top of this function. It is the half that is genuinely Task Core's:
+    #      it finds tasks the database still believes are unfinished and, because
+    #      the worker adapter declares `recover_after_restart`, parks them in
+    #      `recovery_required`.
+    #   2. This call is the other half. It reads the ids Task Core parked —
+    #      it does not scan for them again — classifies each dispatch from
+    #      durable state plus Git, records the classification and settles the
+    #      task at the terminal state that classification actually supports.
+    #
+    # Reversed, it would find nothing: the tasks are not parked yet. Deferred to
+    # the first request, it would race a caller dispatching into a project whose
+    # previous worker had not been settled.
+    #
+    # **Nothing is re-executed.** No worker is launched, no prompt is re-sent, no
+    # worktree is created, reset or deleted, and no task ever reaches `completed`
+    # by this path — see `WorkerDispatchService.reconcile_after_restart`. It is
+    # classification only, and it is idempotent: reconciliations are keyed by
+    # dispatch, so restarting repeatedly records the first answer and no more.
+    #
+    # `create=False`: a host that has never planned anything does not gain a
+    # planner database because it restarted. With no database there are no
+    # dispatches, so there is provably nothing to settle.
+    _reconciler = _dispatcher(create=False)
+    if _reconciler is not None:
+        # `state_dir` is passed explicitly rather than defaulted. It is where the
+        # worker journals and worktrees live, this is the layer that knows the
+        # host's configuration, and a reconciler guessing its own location is the
+        # one place recovery could look at the wrong directory.
+        _reconciler.reconcile_after_restart(state_dir=Path(config.state_dir))
+
     @app.post(
         "/api/development-requests",
         status_code=201,
@@ -3222,6 +3340,94 @@ def create_app(
         return JSONResponse(
             outcome.to_dict(),
             status_code=200 if outcome.replayed else 201,
+            headers={"Cache-Control": "no-store"},
+        )
+
+    # -- dispatching an approved prompt, workstation-private (M2L PR1e wiring) -
+    #
+    # The one execution-authority-bearing route in the development-control path,
+    # and the only one in this file guarded by `require_token` rather than
+    # `require_task_caller`. That is not a preference: the Actions bridge holds a
+    # credential for a bounded read surface plus one planner write, and starting
+    # a worker that can edit files and commit is categorically not in it. The
+    # bridge's key is refused here because `require_token` has never heard of it
+    # — an absence, not a check, which is the same property M2I.5 relies on for
+    # every other route in this file.
+    #
+    # **The caller supplies one opaque id.** It is a path parameter, and the body
+    # allowlist below is *empty*, so any field at all is a 422 from `_task_body`.
+    # There is nowhere to put a prompt, a path, a project root, an adapter id, a
+    # model, a provider, a subject fingerprint, a command, argv, a branch or a
+    # workspace id — not validated and rejected, absent. Everything the worker
+    # runs with is resolved from durable local state by the dispatcher.
+    #
+    # **No second gate lives here.** This handler runs no approval logic of its
+    # own: it calls `dispatch_approved_worker_prompt`, which derives the human
+    # gate from the persisted planner result and its authority event, verifies
+    # the approval binds the *current* prompt bytes, resolves the project through
+    # host-owned configuration and hands Task Core the exact approved prompt. A
+    # duplicated check here would be a second opinion about authority, and the
+    # day the two disagreed one of them would be wrong silently.
+
+    @app.post(
+        "/api/planner-requests/{planner_request_id}/dispatch",
+        dependencies=[Depends(require_token)],
+    )
+    async def dispatch_planner_request(
+        planner_request_id: str, request: Request
+    ) -> JSONResponse:
+        """Start the bounded worker for one already-approved planner prompt.
+
+        The request body must be empty. `provenance` is not a field either: it is
+        assigned here from the authenticated surface as `local_call`, because a
+        caller choosing how its own decision is later attributed is the opposite
+        of what an authority record is for.
+
+        Idempotent, and the guarantee is the dispatcher's rather than this
+        route's: a second call for the same request returns the dispatch that
+        already exists and starts nothing. The status line reports which of those
+        happened — 201 when this call created the dispatch, 200 when it found
+        one — using the same convention `POST /api/tasks` follows.
+        """
+        from .planner.authority import AuthorityProvenance
+
+        dispatcher = _dispatcher()
+        if dispatcher is None:
+            # No planner database means nothing was ever planned here, so there
+            # is no request to dispatch. Answered as "no such request" rather
+            # than as a host-state error, because that is what it is.
+            raise ApiError(
+                code="planner_request_unknown",
+                message="no planner request by that id",
+                status_code=404,
+                detail=planner_request_id,
+            )
+        await _task_body(request, allowed=set())
+
+        # Read before the write, so the status line can tell "created" from
+        # "already there". The *idempotency* does not rest on this — the
+        # dispatcher re-reads under its own lock and derives Task Core's request
+        # key rather than minting one, so two racing callers still produce one
+        # worker even though both would see nothing here.
+        existed = dispatcher.view(planner_request_id) is not None
+        try:
+            view = await run_in_threadpool(
+                dispatcher.dispatch_approved_worker_prompt,
+                planner_request_id,
+                provenance=AuthorityProvenance.local_call(),
+            )
+        except _PlannerError as refusal:
+            raise ApiError(
+                code=getattr(refusal, "reason", None) or refusal.reason_code,
+                message=str(refusal),
+                status_code=_DISPATCH_STATUS.get(
+                    getattr(refusal, "reason", None) or refusal.reason_code, 409
+                ),
+                detail=refusal.detail,
+            )
+        return JSONResponse(
+            view.to_dict(),
+            status_code=200 if existed else 201,
             headers={"Cache-Control": "no-store"},
         )
 

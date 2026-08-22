@@ -411,7 +411,24 @@ class WorkerDispatchService:
         and once the task leaves ``recovery_required`` it is terminal, so the
         second pass finds nothing to do at all.
         """
-        directory = Path(state_dir) if state_dir is not None else _default_state_dir()
+        # `state_dir` is required in practice and was always passed by the only
+        # caller that existed, which is why the missing-name bug below it went
+        # unnoticed: this line used to fall back to `_default_state_dir()`, a
+        # function that is not defined in this module or imported into it. That
+        # was unreachable dead code while nothing in the daemon called this
+        # method. Wiring it into start-up makes it one omitted keyword argument
+        # away from a `NameError` that would take the whole process down, so the
+        # fallback says what is wrong instead of failing on a missing global.
+        # This layer cannot resolve the host's state directory on its own — it
+        # holds a store, a task service and a clock, and no configuration — so
+        # refusing is the honest answer rather than guessing a path.
+        if state_dir is None:
+            raise PlannerError(
+                "reconcile_after_restart needs the host's state directory; "
+                "this layer holds no configuration to derive one from",
+                detail="state_dir",
+            )
+        directory = Path(state_dir)
         tally: Dict[str, int] = {}
 
         parked = self._recovery_required_tasks()
