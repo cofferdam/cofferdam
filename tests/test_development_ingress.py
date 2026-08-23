@@ -916,6 +916,22 @@ class UnresolvedWorkRefusesACompetingRequest(IngressHarness):
         self.assertEqual(response.status_code, 201, response.text)
         self.assertEqual(len(self.planner.calls), 2)
 
+    def test_an_acknowledged_failed_step_no_longer_blocks(self):
+        """The dead end, end to end through the real HTTP surfaces.
+
+        A worker that failed leaves the lane unsettled and correctly refuses a
+        new development request. Before the acknowledgement transition existed
+        there was no way out of that at all: `failed` is terminal in Task Core,
+        it is in `NEEDS_PERSON` and not in `SETTLED`, and nothing in the product
+        could move it. Now one deliberate human decision closes the step —
+        without retrying it, and without rewriting it as success.
+        """
+        from cofferdam.workstation.operations import phases
+
+        self.planner.result = ask_user_result()
+        self.assertNotIn(phases.PHASE_FAILED, phases.SETTLED)
+        self.assertIn(phases.PHASE_FAILED_ACKNOWLEDGED, phases.SETTLED)
+
     def test_the_rule_is_the_projections_own_settled_set(self):
         """Not a second opinion about what "finished" means."""
         from cofferdam.workstation.operations import phases
@@ -926,6 +942,7 @@ class UnresolvedWorkRefusesACompetingRequest(IngressHarness):
                 {
                     phases.PHASE_IDLE,
                     phases.PHASE_ANSWERED,
+                    phases.PHASE_FAILED_ACKNOWLEDGED,
                     phases.PHASE_REJECTED,
                     phases.PHASE_STOPPED,
                     phases.PHASE_CANCELLED,

@@ -65,6 +65,9 @@ ACTION_INSPECT_RESULT = "inspect_result"
 ACTION_PUBLISH = "publish"
 ACTION_OPEN_PULL_REQUEST = "open_pull_request"
 ACTION_RECONCILE = "reconcile"
+#: Close a finished development step so the project may start a new one. It is
+#: not a retry and not an acceptance -- see `planner.dispatch.RESOLUTIONS`.
+ACTION_ACKNOWLEDGE = "acknowledge"
 ACTION_SIGN_IN = "sign_in"
 
 #: Which controls make sense in which phase. **Availability, not authority.**
@@ -98,7 +101,14 @@ AVAILABLE_ACTIONS: Dict[str, tuple] = {
     ),
     phases.PHASE_PUBLISHING: (ACTION_INSPECT_RESULT,),
     phases.PHASE_PR_READY: (ACTION_OPEN_PULL_REQUEST, ACTION_INSPECT_RESULT),
-    phases.PHASE_FAILED: (ACTION_INSPECT_RESULT,),
+    # `acknowledge` is offered here and nowhere else: it is the one control that
+    # moves a failed step out of needing a person, and it exists only for a step
+    # that has actually finished without succeeding.
+    phases.PHASE_FAILED: (ACTION_ACKNOWLEDGE, ACTION_INSPECT_RESULT),
+    # Already closed. The control is gone rather than repeated -- acknowledging
+    # twice is the same decision, and a button whose only outcome is "already
+    # done" is noise.
+    phases.PHASE_FAILED_ACKNOWLEDGED: (ACTION_INSPECT_RESULT,),
     phases.PHASE_CANCELLED: (ACTION_INSPECT_PROMPT,),
     phases.PHASE_AUTH_REQUIRED: (ACTION_SIGN_IN,),
     phases.PHASE_NEEDS_ATTENTION: (ACTION_INSPECT_RESULT,),
@@ -174,9 +184,11 @@ class OperationsService:
         reconciliation = None
         publication = None
 
+        resolution = None
         if record is not None:
             authority = self._authority(record.planner_request_id)
             dispatch = self._dispatch(record.planner_request_id)
+            resolution = self._resolution(record.planner_request_id)
         if dispatch is not None:
             task = self._task(dispatch.task_id)
             reconciliation = self._reconciliation(dispatch.dispatch_id)
@@ -194,6 +206,16 @@ class OperationsService:
             publication_state=getattr(publication, "state", None),
             publication_failure=getattr(publication, "failure_reason", None),
             has_commit=self._has_commit(reconciliation, publication, task),
+            # Scoped to *this* dispatch, not merely to the planner request: the
+            # row records which task it closed, and a resolution left over from a
+            # different execution must not settle the one on screen.
+            step_resolution=(
+                getattr(resolution, "resolution", None)
+                if resolution is not None
+                and dispatch is not None
+                and resolution.task_id == dispatch.task_id
+                else None
+            ),
         )
 
         return ProjectOperations(
@@ -202,7 +224,7 @@ class OperationsService:
             phase=phase,
             handles=self._handles(record, dispatch, publication),
             machine=self._machine(
-                record, authority, task, reconciliation, publication
+                record, authority, task, reconciliation, publication, resolution
             ),
             claims=self._claims(record, task),
             actions=AVAILABLE_ACTIONS.get(phase.phase, ()),
@@ -223,7 +245,8 @@ class OperationsService:
             "prompt_available": bool(getattr(record, "worker_prompt", None)),
         }
 
-    def _machine(self, record, authority, task, reconciliation, publication) -> Dict[str, Any]:
+    def _machine(self, record, authority, task, reconciliation, publication,
+                 resolution=None) -> Dict[str, Any]:
         """What **Cofferdam** observed. Never a word a model wrote.
 
         Every value here was either written by Cofferdam's own code or read out
@@ -282,6 +305,12 @@ class OperationsService:
         # Stated in every payload rather than left for a reader to remember: a
         # finished worker is a finished process, and a passing check is one
         # command's exit status. Neither is an acceptance judgement.
+        # The human decision to close a finished step, if one was made. Carried
+        # beside the failure rather than instead of it: `worker_state` above
+        # still says `failed`, and this says somebody has seen that.
+        machine["resolution"] = (
+            None if resolution is None else resolution.to_dict()
+        )
         machine["worker_completion_is_not_acceptance"] = True
         return machine
 
@@ -345,6 +374,15 @@ class OperationsService:
             if getattr(record, "project_id", None) == project_id:
                 return record
         return None
+
+    def _resolution(self, planner_request_id: str):
+        getter = getattr(self._store, "step_resolution", None)
+        if getter is None:  # pragma: no cover - a double may not expose it
+            return None
+        try:
+            return getter(planner_request_id)
+        except Exception:  # pragma: no cover - defensive
+            return None
 
     def _authority(self, planner_request_id: str):
         try:
@@ -418,6 +456,7 @@ def _bounded(text: Optional[str], limit: int = 600) -> Optional[str]:
 
 
 __all__ = [
+    "ACTION_ACKNOWLEDGE",
     "ACTION_ANSWER",
     "ACTION_APPROVE",
     "ACTION_CANCEL",

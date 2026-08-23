@@ -499,8 +499,10 @@ class RouteInventory(unittest.TestCase):
         # assertion -- the assertion above is that exactly one *assessment* route
         # exists and it is a GET. This total is a tripwire for an unnoticed
         # surface change, so it moves when a reviewed PR adds routes and stays
-        # put otherwise.
-        self.assertEqual(len(routes), 87, "route count moved unexpectedly")
+        # put otherwise. 88 since the failed-step acknowledgement added
+        # `POST /api/planner-requests/{planner_request_id}/acknowledge`, also on
+        # `require_token`.
+        self.assertEqual(len(routes), 88, "route count moved unexpectedly")
 
     def test_no_evaluation_or_criteria_mutation_route_exists(self):
         for method, path in self._routes():

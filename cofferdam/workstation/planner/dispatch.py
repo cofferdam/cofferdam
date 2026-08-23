@@ -99,6 +99,40 @@ REFUSE_NO_PROJECT = "project_identity_missing"
 REFUSE_PROJECT_UNRESOLVED = "project_unresolved"
 REFUSE_PROJECT_INELIGIBLE = "project_not_eligible_for_development"
 
+# -- closing a finished step ---------------------------------------------------
+#
+# A person acknowledging a finished development step so the project may start a
+# new one. One word, and the list is the assertion: there is no `retry`, no
+# `reopen`, no `accept` and no `succeed`, so none of them can be argued into this
+# path later. Acknowledgement settles the *lane*; it says nothing about whether
+# the work was any good, and it rewrites no history.
+
+RESOLUTION_ACKNOWLEDGED = "acknowledged"
+
+RESOLUTIONS: Tuple[str, ...] = (RESOLUTION_ACKNOWLEDGED,)
+
+#: The task states a step may be closed from. **Exactly one**, and the list is
+#: scoped to what this build actually implements rather than to what a resolution
+#: might one day mean.
+#:
+#: `failed` acknowledges into `failed_acknowledged`, which has a phase, a
+#: sentence, an action set and an ingress consequence that were all designed and
+#: reviewed together. `interrupted` and `cancelled` are terminal too and have
+#: none of that, so admitting them here would settle a lane into a state nobody
+#: specified. They are a later decision with their own phases beside them, not a
+#: tuple entry added in advance -- and the storage CHECK says the same thing one
+#: layer down, so neither can drift ahead of the other.
+#:
+#: `completed` is absent for a different reason: a step that finished has nothing
+#: for a person to close, and offering the control there would invite
+#: acknowledgement to be read as acceptance.
+RESOLVABLE_TASK_STATES: Tuple[str, ...] = ("failed",)
+
+REFUSE_NO_DISPATCH = "step_never_dispatched"
+REFUSE_STEP_NOT_FINISHED = "step_not_finished"
+REFUSE_STEP_SUBJECT_MISMATCH = "step_subject_mismatch"
+REFUSE_ALREADY_RESOLVED = "step_already_resolved"
+
 REFUSAL_REASONS: Tuple[str, ...] = (
     REFUSE_NO_REQUEST,
     REFUSE_NOT_SUCCEEDED,
@@ -113,6 +147,16 @@ REFUSAL_REASONS: Tuple[str, ...] = (
     REFUSE_PROJECT_UNRESOLVED,
     REFUSE_PROJECT_INELIGIBLE,
 )
+
+
+RESOLUTION_ID_PREFIX = "res_"
+
+
+def new_resolution_id() -> str:
+    """Server-minted, like every other id in this package. No caller supplies one."""
+    import secrets
+
+    return RESOLUTION_ID_PREFIX + secrets.token_hex(13)
 
 
 def new_dispatch_id() -> str:
@@ -251,12 +295,15 @@ def evaluate_dispatch(record: PlannerRecord, gate: HumanGate) -> DispatchDecisio
 
 __all__ = [
     "DISPATCH_ID_PREFIX",
+    "RESOLUTION_ID_PREFIX",
     "REFUSAL_REASONS",
+    "REFUSE_ALREADY_RESOLVED",
     "REFUSE_AWAITING",
     "REFUSE_NOT_APPROVED",
     "REFUSE_NOT_A_PROMPT",
     "REFUSE_NOT_SUCCEEDED",
     "REFUSE_NO_PROJECT",
+    "REFUSE_NO_DISPATCH",
     "REFUSE_NO_PROMPT",
     "REFUSE_NO_REQUEST",
     "REFUSE_PROJECT_INELIGIBLE",
@@ -264,6 +311,11 @@ __all__ = [
     "REFUSE_REJECTED",
     "REFUSE_SCHEMA",
     "REFUSE_STALE",
+    "REFUSE_STEP_NOT_FINISHED",
+    "REFUSE_STEP_SUBJECT_MISMATCH",
+    "RESOLUTIONS",
+    "RESOLUTION_ACKNOWLEDGED",
+    "RESOLVABLE_TASK_STATES",
     "TAG_DISPATCH_REQUEST",
     "WORKER_KINDS",
     "WORKER_KIND_CLAUDE_CODE",
@@ -271,5 +323,6 @@ __all__ = [
     "dispatch_request_key",
     "evaluate_dispatch",
     "new_dispatch_id",
+    "new_resolution_id",
     "worker_prompt_digest",
 ]
