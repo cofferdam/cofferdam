@@ -50,20 +50,31 @@ from typing import Any, Dict, List, Optional
 
 from ..tasks.errors import ProjectDisabled, ProjectRootInvalid, ProjectUnknown
 from ..worker import reconcile
-from .authority import AuthorityProvenance, derive_gate
+from .authority import AuthorityProvenance, clean_rejection_reason, derive_gate
 from .dispatch import (
+    REFUSE_NO_DISPATCH,
     REFUSE_NO_REQUEST,
     REFUSE_PROJECT_INELIGIBLE,
     REFUSE_PROJECT_UNRESOLVED,
+    REFUSE_STEP_NOT_FINISHED,
+    REFUSE_STEP_SUBJECT_MISMATCH,
+    RESOLUTION_ACKNOWLEDGED,
+    RESOLVABLE_TASK_STATES,
     WORKER_KIND_CLAUDE_CODE,
     DispatchDecision,
     dispatch_request_key,
     evaluate_dispatch,
     new_dispatch_id,
+    new_resolution_id,
     worker_prompt_digest,
 )
 from .errors import PlannerAuthorityInvalid, PlannerError
-from .store import DispatchReconciliation, PlannerStore, WorkerDispatch
+from .store import (
+    DispatchReconciliation,
+    PlannerStore,
+    StepResolution,
+    WorkerDispatch,
+)
 
 #: The adapter this build dispatches to. Code-owned, and there is no parameter
 #: anywhere above that selects one — "which agent runs my approved prompt" is
@@ -327,6 +338,116 @@ class WorkerDispatchService:
             # same row — so there is one worker, and theirs is the record.
             stored = self._store.dispatch(planner_request_id)
         return self._existing(stored)
+
+    def acknowledge_failed_step(
+        self,
+        planner_request_id: str,
+        *,
+        expected_task_id: str,
+        provenance: AuthorityProvenance,
+        note: Optional[str] = None,
+    ) -> "StepResolution":
+        """Record that a person closed this finished development step.
+
+        What this is
+        ------------
+
+        The lane-settling half of a finished step, and **nothing else**. A worker
+        that failed leaves the project unable to start a new development request,
+        because the operations projection correctly reports the step as needing a
+        person and the ingress correctly refuses to plan over it. This is that
+        person saying *I have looked at it*.
+
+        What it deliberately is not
+        ---------------------------
+
+        Not a retry, not a rerun, not an acceptance and not a verdict. It creates
+        no task, no dispatch and no planner request; it starts no worker and
+        touches no adapter. The task stays ``failed``, the dispatch row stays as
+        it was, the planner request stays as it was, and the worktree stays on
+        disk — this method writes **one row into one table** and has no parameter
+        that could do anything else. `RESOLUTIONS` contains one word for the same
+        reason: a vocabulary with no ``retry`` in it cannot grow one by argument.
+
+        Exact subject binding
+        ---------------------
+
+        The caller names the planner request and **asserts which task it believes
+        it is closing**. Everything else is resolved from durable state: the
+        dispatch comes off the planner request, and the task id comes off the
+        dispatch. So an acknowledgement cannot be aimed at one step and land on
+        another — a caller holding a stale view names a task this step does not
+        have and is refused, which is the same stale-view rule
+        `PlannerAuthorityService._verify_subject` applies to an approval.
+
+        Idempotent by storage. A second acknowledgement of the same step returns
+        the first row; it does not write a second, and it does not overwrite the
+        provenance or the note of the person who actually decided.
+        """
+        if not isinstance(provenance, AuthorityProvenance):
+            raise PlannerAuthorityInvalid("provenance must be an AuthorityProvenance")
+
+        record = self._store.get(planner_request_id)
+        if record is None:
+            raise WorkerDispatchRefused(
+                "no planner request by that id",
+                reason=REFUSE_NO_REQUEST,
+                detail=planner_request_id,
+            )
+
+        dispatch = self._store.dispatch(planner_request_id)
+        if dispatch is None:
+            # Nothing was ever run for this request, so there is no finished step
+            # to close. Whatever is holding this project up, it is not this.
+            raise WorkerDispatchRefused(
+                "this planner request never reached a worker, so it has no "
+                "finished step to acknowledge",
+                reason=REFUSE_NO_DISPATCH,
+                detail=planner_request_id,
+            )
+
+        # The subject check, before anything is read about the task. A caller
+        # that named the wrong task is looking at a different step and must not
+        # be told anything about this one.
+        if str(expected_task_id) != dispatch.task_id:
+            raise WorkerDispatchRefused(
+                "that is not the task this development step dispatched",
+                reason=REFUSE_STEP_SUBJECT_MISMATCH,
+                detail=planner_request_id,
+            )
+
+        task = self._task(dispatch.task_id)
+        state = getattr(task, "state", None)
+        if state not in RESOLVABLE_TASK_STATES:
+            # Running, queued, waiting, completed, or a task that no longer
+            # resolves. A step still in flight is not a step to close, and a
+            # completed one has nothing to close — see `RESOLVABLE_TASK_STATES`.
+            raise WorkerDispatchRefused(
+                "only a development step that finished without succeeding can be "
+                "acknowledged",
+                reason=REFUSE_STEP_NOT_FINISHED,
+                detail=str(state),
+            )
+
+        return self._store.record_step_resolution(
+            StepResolution(
+                resolution_id=new_resolution_id(),
+                planner_request_id=planner_request_id,
+                dispatch_id=dispatch.dispatch_id,
+                task_id=dispatch.task_id,
+                project_id=dispatch.project_id,
+                resolution=RESOLUTION_ACKNOWLEDGED,
+                resolved_task_state=state,
+                note=clean_rejection_reason(note),
+                actor=provenance.actor,
+                source=provenance.source,
+                recorded_at=self._clock(),
+            )
+        )
+
+    def resolution(self, planner_request_id: str) -> Optional["StepResolution"]:
+        """The person's decision to close this step, if one was ever made."""
+        return self._store.step_resolution(planner_request_id)
 
     def cancel(self, planner_request_id: str):
         """Stop the worker for one dispatch, through Task Core's own cancellation.

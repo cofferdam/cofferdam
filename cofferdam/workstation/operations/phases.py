@@ -99,6 +99,23 @@ PHASE_PR_READY = "pr_ready"
 #: Something went wrong: the planner, the worker, or the publisher.
 PHASE_FAILED = "failed"
 
+#: A person looked at a failed step and closed it. **Still a failure.**
+#:
+#: The word keeps `failed` in it deliberately. This phase does not rewrite the
+#: outcome — the task is still `failed`, the failure record is still readable,
+#: and `machine.worker_state` still says so. What it adds is the second fact a
+#: reader needs: somebody has seen it, so nothing is waiting on them, and the
+#: project may start a new development step.
+#:
+#: A distinct phase rather than a flag on `failed`, for the same reason
+#: `answered` is a phase rather than a flag on `awaiting_user_answer`: `phase` is
+#: the single derived word every consumer branches on, `settled` and
+#: `needs_person` are computed *from* it by set membership, and
+#: `AVAILABLE_ACTIONS` is keyed by it. A `failed` that was somehow settled would
+#: make the word and the booleans disagree, and every reader would have to learn
+#: which one to trust.
+PHASE_FAILED_ACKNOWLEDGED = "failed_acknowledged"
+
 #: A person cancelled the work.
 PHASE_CANCELLED = "cancelled"
 
@@ -125,6 +142,7 @@ PHASES: Tuple[str, ...] = (
     PHASE_PUBLISHING,
     PHASE_PR_READY,
     PHASE_FAILED,
+    PHASE_FAILED_ACKNOWLEDGED,
     PHASE_CANCELLED,
     PHASE_AUTH_REQUIRED,
     PHASE_NEEDS_ATTENTION,
@@ -161,6 +179,10 @@ SETTLED: frozenset = frozenset(
     {
         PHASE_IDLE,
         PHASE_ANSWERED,
+        # A closed failure is settled and a bare failure is not. That single
+        # difference is what lets a project start a new development step after a
+        # worker fails, and it is a human decision rather than a timeout.
+        PHASE_FAILED_ACKNOWLEDGED,
         PHASE_REJECTED,
         PHASE_STOPPED,
         PHASE_CANCELLED,
@@ -191,9 +213,13 @@ _RANK: Dict[str, int] = {
     PHASE_RECOVERY_RECONCILED: 13,
     PHASE_REJECTED: 14,
     PHASE_ANSWERED: 15,
-    PHASE_STOPPED: 16,
-    PHASE_CANCELLED: 17,
-    PHASE_IDLE: 18,
+    # Settled, and ranked among the other terminal human outcomes. It sorts
+    # below every phase that still needs somebody, which is the whole point
+    # of acknowledging it.
+    PHASE_FAILED_ACKNOWLEDGED: 16,
+    PHASE_STOPPED: 17,
+    PHASE_CANCELLED: 18,
+    PHASE_IDLE: 19,
 }
 
 
@@ -234,6 +260,10 @@ SENTENCES: Dict[str, str] = {
     PHASE_PUBLISHING: "Publishing the branch.",
     PHASE_PR_READY: "A pull request is open and ready for your review.",
     PHASE_FAILED: "This step did not succeed.",
+    PHASE_FAILED_ACKNOWLEDGED: (
+        "This step did not succeed, and you have closed it. Nothing was "
+        "rerun; you can start a new step."
+    ),
     PHASE_CANCELLED: "You stopped this step.",
     PHASE_AUTH_REQUIRED: "Cofferdam needs you to sign something in before it can continue.",
     PHASE_NEEDS_ATTENTION: "Something does not add up and needs a look.",
@@ -288,6 +318,7 @@ def derive(
     publication_state: Optional[str],
     publication_failure: Optional[str],
     has_commit: bool,
+    step_resolution: Optional[str] = None,
 ) -> Phase:
     """The projection. Reads facts in the order the work actually flows.
 
@@ -337,6 +368,14 @@ def derive(
     if task_state == "cancelled":
         return build(PHASE_CANCELLED, "task.state=cancelled")
     if task_state == "failed":
+        if step_resolution is not None:
+            # A durable human decision about this exact step outranks the raw
+            # component state it was recorded about — the rule `answer` already
+            # follows one block down. The task is *still* failed and this branch
+            # does not touch it; what changed is that nobody is waiting.
+            return build(
+                PHASE_FAILED_ACKNOWLEDGED, f"resolution={step_resolution}"
+            )
         return build(PHASE_FAILED, "task.state=failed")
     if task_state == "interrupted":
         return build(PHASE_WORKER_INTERRUPTED, "task.state=interrupted")
@@ -399,6 +438,7 @@ __all__ = [
     "PHASE_CANCELLED",
     "PHASE_COMMIT_READY",
     "PHASE_FAILED",
+    "PHASE_FAILED_ACKNOWLEDGED",
     "PHASE_IDLE",
     "PHASE_NEEDS_ATTENTION",
     "PHASE_PLANNER_PREPARING",

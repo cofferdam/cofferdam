@@ -704,6 +704,12 @@ _DISPATCH_STATUS = {
     "project_identity_missing": 409,
     "project_unresolved": 409,
     "project_not_eligible_for_development": 409,
+    # Closing a finished step (the acknowledgement route below). Same closed-map
+    # discipline: 404 only for "there is no such planner request", and every
+    # other refusal is a statement about state.
+    "step_never_dispatched": 409,
+    "step_not_finished": 409,
+    "step_subject_mismatch": 409,
 }
 
 CALLER_ACTIONS_BRIDGE = "actions_bridge"
@@ -3428,6 +3434,73 @@ def create_app(
         return JSONResponse(
             view.to_dict(),
             status_code=200 if existed else 201,
+            headers={"Cache-Control": "no-store"},
+        )
+
+    # -- closing a finished development step (workstation-private) ------------
+    #
+    # The second execution-adjacent human decision in this file, and it is on
+    # `require_token` for the same reason the dispatch route above is: it is what
+    # lets a project start doing work again, and the Actions bridge holds no
+    # credential for that. The bridge is refused here because `require_token` has
+    # never heard of its key.
+    #
+    # **This is not a retry, and there is no argument through which it could
+    # become one.** It creates no task, no dispatch and no planner request; it
+    # starts no worker; and it changes no task state. The historical step stays
+    # `failed`, its dispatch row stays as it was, the planner request stays as it
+    # was, and the worktree stays on disk. What it writes is one row saying a
+    # person has seen it — see `planner.dispatch.RESOLUTIONS`, which contains one
+    # word and deliberately not `retry`.
+    #
+    # The body carries `expected_task_id` and nothing else. That is the exact
+    # subject binding: the caller asserts which task it believes it is closing,
+    # the server resolves the real one from the dispatch row, and a mismatch is
+    # refused — the same stale-view rule an approval follows. There is no field
+    # for a state, an outcome, a phase, `settled`, a path or a provenance claim.
+
+    @app.post(
+        "/api/planner-requests/{planner_request_id}/acknowledge",
+        dependencies=[Depends(require_token)],
+    )
+    async def acknowledge_development_step(
+        planner_request_id: str, request: Request
+    ) -> JSONResponse:
+        """Close a finished development step. **Not a retry, not an acceptance.**
+
+        Idempotent: acknowledging twice returns the first decision, with its
+        original provenance and timestamp, and writes nothing further.
+        """
+        from .planner.authority import AuthorityProvenance
+
+        dispatcher = _dispatcher()
+        if dispatcher is None:
+            raise ApiError(
+                code="planner_request_unknown",
+                message="no planner request by that id",
+                status_code=404,
+                detail=planner_request_id,
+            )
+        payload = await _task_body(request, allowed={"expected_task_id", "note"})
+        try:
+            resolution = await run_in_threadpool(
+                dispatcher.acknowledge_failed_step,
+                planner_request_id,
+                expected_task_id=payload.get("expected_task_id"),
+                provenance=AuthorityProvenance.local_call(),
+                note=payload.get("note"),
+            )
+        except _PlannerError as refusal:
+            raise ApiError(
+                code=getattr(refusal, "reason", None) or refusal.reason_code,
+                message=str(refusal),
+                status_code=_DISPATCH_STATUS.get(
+                    getattr(refusal, "reason", None) or refusal.reason_code, 409
+                ),
+                detail=refusal.detail,
+            )
+        return JSONResponse(
+            {"resolution": resolution.to_dict()},
             headers={"Cache-Control": "no-store"},
         )
 

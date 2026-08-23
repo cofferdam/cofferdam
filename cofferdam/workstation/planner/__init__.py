@@ -132,6 +132,7 @@ from .service import (
 )
 from .hashing import authority_subject_fingerprint, valid_fingerprint
 from .store import (
+    StepResolution,
     PLANNER_SCHEMA_VERSION,
     STATUS_FAILED,
     STATUS_INTERRUPTED,
@@ -204,6 +205,7 @@ __all__ = [
     "PlannerRecord",
     "PlannerService",
     "PlannerStore",
+    "StepResolution",
     "PlanningOutcome",
     "ProjectionSource",
     "PlanningTurn",

@@ -85,7 +85,7 @@ DATABASE_FILENAME = "planner.sqlite3"
 #: question, "has this external request id already been turned into a planner
 #: request, and which one", and everything else about that planner request is
 #: read from ``planner_requests`` where it has always lived.
-PLANNER_SCHEMA_VERSION = 6
+PLANNER_SCHEMA_VERSION = 7
 
 STATUS_PENDING = "pending"
 STATUS_RUNNING = "running"
@@ -415,6 +415,72 @@ CREATE UNIQUE INDEX IF NOT EXISTS planner_ingress_one_per_request
     WHERE planner_request_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS planner_ingress_claimed
     ON planner_ingress_receipts (claimed_at);
+
+-- That a person looked at a finished development step and closed the lane on it.
+-- The fourth fact in the chain, and it is kept apart from the other three for
+-- exactly the reason they are kept apart from each other: approval is what a
+-- person authorized *before* the work, dispatch is what Cofferdam did with it,
+-- the task is what the worker made of it, and this is what a person decided
+-- *afterwards*. Collapsing this into `planner_authority_events` would be wrong
+-- three ways at once, and the storage layer says so rather than the reviewer:
+-- that table is unique per planner request and this request already holds its
+-- terminal `approve`; its `authority_action` CHECK admits only the pre-dispatch
+-- vocabulary; and its `subject_fingerprint` is over the prompt bytes, which is
+-- not what is being decided about here.
+--
+-- **This record changes no history.** There is no task state column, no outcome,
+-- no result and no verdict. The task stays `failed`, the dispatch stays as it
+-- was, the planner request stays as it was, and the worktree stays on disk. All
+-- this row says is that a person has seen it and the project may move on.
+--
+-- `task_id` and `dispatch_id` are stored rather than joined, the same rule the
+-- dispatch row follows: a resolution must be able to prove from this row alone
+-- which execution it discharged, and the exact-subject check that guards the
+-- write compares against these values.
+--
+-- Unique on `planner_request_id`: one development step, one resolution. A second
+-- acknowledgement of the same step is the same decision, not a new one -- see
+-- `record_step_resolution` for why that returns the first row rather than
+-- writing another.
+CREATE TABLE IF NOT EXISTS planner_step_resolutions (
+    resolution_id       TEXT PRIMARY KEY,
+    planner_request_id  TEXT NOT NULL,
+    dispatch_id         TEXT NOT NULL,
+    task_id             TEXT NOT NULL,
+    project_id          TEXT NOT NULL,
+    resolution          TEXT NOT NULL,
+    resolved_task_state TEXT NOT NULL,
+    note                TEXT,
+    actor               TEXT NOT NULL,
+    source              TEXT NOT NULL,
+    recorded_at         TEXT NOT NULL,
+
+    FOREIGN KEY (planner_request_id)
+        REFERENCES planner_requests (planner_request_id),
+    FOREIGN KEY (dispatch_id)
+        REFERENCES planner_worker_dispatches (dispatch_id),
+
+    -- One word, and deliberately only one. There is no `retry`, no `reopen`, no
+    -- `accept` and no `succeed`: a vocabulary that cannot express those cannot
+    -- be argued into them later.
+    CHECK (resolution IN ('acknowledged')),
+    CHECK (actor = 'user'),
+    -- The state the step was actually in when a person closed it, recorded so a
+    -- reader never has to trust that it was the one this build allows.
+    --
+    -- **One word, and only the one this build has designed behaviour for.** A
+    -- failed step acknowledges into `failed_acknowledged`; there is no reviewed
+    -- phase, sentence, action set or ingress consequence for an acknowledged
+    -- `interrupted` or `cancelled` step, so the column will not hold one. An
+    -- earlier draft listed all three terminal states, which would have let
+    -- storage promise a capability the state machine does not have -- the kind
+    -- of forward-compatibility that reads as a decision somebody already made.
+    -- Widening this is a deliberate migration with its own phases beside it.
+    CHECK (resolved_task_state = 'failed')
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS planner_resolution_one_per_request
+    ON planner_step_resolutions (planner_request_id);
 """
 
 
@@ -650,6 +716,51 @@ _DISPATCH_COLUMNS = (
 
 
 @dataclass(frozen=True)
+class StepResolution:
+    """A person's decision to close a finished development step. History only.
+
+    It records that somebody looked, not that anything succeeded. There is no
+    outcome, verdict or acceptance field here and there is nowhere to put one:
+    what the worker did is Task Core's answer and stays Task Core's answer, and
+    this row's whole content is *who closed the lane, over which step, when*.
+
+    ``resolved_task_state`` is the state the step was in at the moment it was
+    closed. Stored rather than re-read so a later reader can see what was
+    actually acknowledged without trusting that the rule which allowed it has
+    not changed since.
+    """
+
+    resolution_id: str
+    planner_request_id: str
+    dispatch_id: str
+    task_id: str
+    project_id: str
+    resolution: str
+    resolved_task_state: str
+    actor: str
+    source: str
+    recorded_at: str
+    note: Optional[str] = None
+
+    def to_dict(self) -> Dict[str, Any]:
+        """The safe read shape. No path, no prompt, no worker output."""
+        return {
+            "resolution_id": self.resolution_id,
+            "planner_request_id": self.planner_request_id,
+            "dispatch_id": self.dispatch_id,
+            "task_id": self.task_id,
+            "resolution": self.resolution,
+            "resolved_task_state": self.resolved_task_state,
+            "note": self.note,
+            "resolved_at": self.recorded_at,
+            "provenance": {"actor": self.actor, "source": self.source},
+            # Said in the payload rather than left to a reader's memory: closing
+            # a step is not a claim that it worked.
+            "acknowledgement_is_not_success": True,
+        }
+
+
+@dataclass(frozen=True)
 class DispatchReconciliation:
     """What a restart found, and what it did about it. One row per dispatch.
 
@@ -777,6 +888,12 @@ _PUBLICATION_COLUMNS = (
 )
 
 
+_RESOLUTION_COLUMNS = (
+    "resolution_id, planner_request_id, dispatch_id, task_id, project_id, "
+    "resolution, resolved_task_state, note, actor, source, recorded_at"
+)
+
+
 _RECONCILIATION_COLUMNS = (
     "dispatch_id, task_id, project_id, outcome, furthest_phase, open_intents, "
     "recovered_commit, checks_observed, check_exit_zero, changed_files, "
@@ -845,6 +962,19 @@ class PlannerStore:
         the tables first and then refused, which meant merely opening a database
         from a newer build left tables behind in it — a refusal that modified the
         thing it was refusing to touch.
+
+        v6 → v7 is additive in the *shape* sense: ``planner_step_resolutions``
+        appears, no existing table gains or loses a column, no CHECK is widened,
+        and every v6 row reads back byte for byte.
+
+        **It is still a version bump, and that decides the rollback.** The guard
+        above is forward-only, so once this build has written ``7`` into
+        ``schema_meta`` a v6 runtime refuses the file outright rather than
+        ignoring a table it does not query — measured, not assumed. Rolling back
+        past this release is therefore a **pair**: flip the slot *and* restore
+        the pre-v7 backup. "Additive" describes the DDL; it does not describe the
+        rollback, and conflating the two is how a slot flip turns into an
+        outage.
 
         v1 → v2 is additive: ``planner_authority_events`` appears, no existing
         column or value is altered, and every v1 planner row reads back
@@ -1485,6 +1615,75 @@ class PlannerStore:
         """What a restart recorded about this dispatch, if one ever did."""
         with self._lock, self._connect() as connection:
             return self._reconciliation_row(connection, dispatch_id)
+
+    # -- step resolution ------------------------------------------------------
+
+    def record_step_resolution(
+        self, resolution: "StepResolution"
+    ) -> "StepResolution":
+        """Close one development step. **First decision wins; never overwritten.**
+
+        ``INSERT OR IGNORE`` against the unique index on ``planner_request_id``,
+        then read back — so the return value is always what the database holds
+        rather than what this call tried to write. Acknowledging the same step
+        twice therefore produces one row and one semantic resolution, and the
+        second caller is told the truth about the first rather than getting a
+        duplicate or a silent overwrite.
+
+        Keeping the *first* decision matters here for the same reason it does one
+        table over: the earliest acknowledgement is the one a person actually
+        made, and letting a later call replace its provenance or its note would
+        rewrite who decided what.
+
+        **Nothing else is touched.** This method writes one row into one table.
+        It does not update the task, the dispatch or the planner request, and it
+        has no parameter that could.
+        """
+        with self._lock, self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            try:
+                connection.execute(
+                    "INSERT OR IGNORE INTO planner_step_resolutions ("
+                    + _RESOLUTION_COLUMNS
+                    + ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        resolution.resolution_id,
+                        resolution.planner_request_id,
+                        resolution.dispatch_id,
+                        resolution.task_id,
+                        resolution.project_id,
+                        resolution.resolution,
+                        resolution.resolved_task_state,
+                        resolution.note,
+                        resolution.actor,
+                        resolution.source,
+                        resolution.recorded_at,
+                    ),
+                )
+                connection.execute("COMMIT")
+            except BaseException:
+                connection.execute("ROLLBACK")
+                raise
+            stored = self._resolution_row(connection, resolution.planner_request_id)
+        if stored is None:  # pragma: no cover - the insert above guarantees one
+            raise PlannerStoreUnavailable("the step resolution could not be read back")
+        return stored
+
+    def step_resolution(self, planner_request_id: str) -> Optional["StepResolution"]:
+        """The person's decision to close this step, if one was ever made."""
+        with self._lock, self._connect() as connection:
+            return self._resolution_row(connection, planner_request_id)
+
+    @staticmethod
+    def _resolution_row(
+        connection: sqlite3.Connection, planner_request_id: str
+    ) -> Optional["StepResolution"]:
+        row = connection.execute(
+            "SELECT " + _RESOLUTION_COLUMNS
+            + " FROM planner_step_resolutions WHERE planner_request_id = ?",
+            (planner_request_id,),
+        ).fetchone()
+        return StepResolution(**dict(row)) if row else None
 
     def dispatches_for_tasks(self, task_ids) -> tuple:
         """The dispatches behind a set of task ids. The recovery pass's query.

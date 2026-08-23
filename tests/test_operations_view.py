@@ -652,6 +652,21 @@ class ThePhaseVocabularyIsComplete(unittest.TestCase):
             phases.SETTLED & phases.NEEDS_PERSON, frozenset({phases.PHASE_PR_READY})
         )
 
+    def test_failed_acknowledged_is_settled_and_failed_is_not(self):
+        """The pair is the whole transition, and the difference is a person."""
+        self.assertIn(phases.PHASE_FAILED_ACKNOWLEDGED, phases.PHASES)
+        self.assertIn(phases.PHASE_FAILED_ACKNOWLEDGED, phases.SETTLED)
+        self.assertNotIn(phases.PHASE_FAILED_ACKNOWLEDGED, phases.BUSY)
+        self.assertNotIn(phases.PHASE_FAILED_ACKNOWLEDGED, phases.NEEDS_PERSON)
+        self.assertNotIn(phases.PHASE_FAILED, phases.SETTLED)
+        self.assertIn(phases.PHASE_FAILED, phases.NEEDS_PERSON)
+
+    def test_the_acknowledged_sentence_does_not_claim_success(self):
+        sentence = phases.SENTENCES[phases.PHASE_FAILED_ACKNOWLEDGED].lower()
+        self.assertIn("did not succeed", sentence)
+        for forbidden in ("rerun", "retry", "succeeded", "passed", "accepted"):
+            self.assertNotIn(forbidden, sentence.replace("nothing was rerun", ""))
+
     def test_answered_is_a_settled_terminal_phase(self):
         self.assertIn(phases.PHASE_ANSWERED, phases.PHASES)
         self.assertIn(phases.PHASE_ANSWERED, phases.SETTLED)
@@ -667,6 +682,7 @@ class ThePhaseVocabularyIsComplete(unittest.TestCase):
 
     def test_a_settled_phase_offers_no_control_that_would_advance_it(self):
         advancing = {
+            opsview.ACTION_ACKNOWLEDGE,
             opsview.ACTION_ANSWER, opsview.ACTION_APPROVE, opsview.ACTION_REJECT,
             opsview.ACTION_PUBLISH, opsview.ACTION_RECONCILE, opsview.ACTION_CANCEL,
         }
@@ -680,6 +696,7 @@ class ThePhaseVocabularyIsComplete(unittest.TestCase):
 
     def test_the_action_vocabulary_is_closed(self):
         known = {
+            opsview.ACTION_ACKNOWLEDGE,
             opsview.ACTION_ANSWER, opsview.ACTION_APPROVE, opsview.ACTION_REJECT,
             opsview.ACTION_CANCEL, opsview.ACTION_INSPECT_PROMPT,
             opsview.ACTION_INSPECT_RESULT, opsview.ACTION_PUBLISH,

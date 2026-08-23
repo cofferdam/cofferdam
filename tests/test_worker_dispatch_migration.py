@@ -153,9 +153,15 @@ class ForwardMigration(MigrationHarness):
         single test whose failure means *somebody changed the schema*.
 
         v4 is PR1f's ``planner_worker_reconciliations``; v5 is PR1h's
-        ``planner_publications``; v6 is M2M PR4's ``planner_ingress_receipts``.
+        ``planner_publications``; v6 is M2M PR4's ``planner_ingress_receipts``;
+        v7 is the failed-step acknowledgement's ``planner_step_resolutions``.
+
+        v7 is additive in shape — one new table, no existing column touched, no
+        CHECK widened — but the store's guard is forward-only, so a v6 runtime
+        refuses a v7 file. Rolling back past this release is a slot flip **plus**
+        a restored pre-v7 backup, not a flip alone.
         """
-        self.assertEqual(PLANNER_SCHEMA_VERSION, 6)
+        self.assertEqual(PLANNER_SCHEMA_VERSION, 7)
 
     def test_every_planner_row_survives(self):
         path = write_v2(self.dir)
@@ -247,3 +253,138 @@ class ForwardRefusal(MigrationHarness):
 
 if __name__ == "__main__":  # pragma: no cover
     unittest.main()
+
+
+class TheV7BumpDecidesTheRollback(MigrationHarness):
+    """Additive DDL is not the same as a reversible deployment.
+
+    Written because the first draft of the v7 note claimed a rollback would stay
+    a pure slot flip. It will not: the store refuses a database from a newer
+    build, so once v7 is written a v6 runtime cannot open it. The deployment
+    consequence is a *pair* — flip the slot and restore the pre-v7 backup — and
+    it is pinned here rather than left in a comment somebody may not read.
+    """
+
+    def test_a_v6_database_migrates_forward_and_gains_the_table(self):
+        import sqlite3
+
+        PlannerStore(self.dir)
+        database = self.dir / "planner.sqlite3"
+        connection = sqlite3.connect(database)
+        connection.execute("DROP TABLE planner_step_resolutions")
+        connection.execute("UPDATE schema_meta SET value='6' WHERE key='schema_version'")
+        connection.commit()
+        connection.close()
+
+        self.assertEqual(PlannerStore(self.dir).schema_version(), PLANNER_SCHEMA_VERSION)
+        present = sqlite3.connect(database).execute(
+            "SELECT 1 FROM sqlite_master WHERE name = 'planner_step_resolutions'"
+        ).fetchone()
+        self.assertIsNotNone(present)
+
+    def test_a_database_from_a_newer_build_is_refused(self):
+        """Which is what makes the rollback a pair rather than a flip."""
+        import sqlite3
+
+        PlannerStore(self.dir)
+        connection = sqlite3.connect(self.dir / "planner.sqlite3")
+        connection.execute(
+            "UPDATE schema_meta SET value = ? WHERE key = 'schema_version'",
+            (str(PLANNER_SCHEMA_VERSION + 1),),
+        )
+        connection.commit()
+        connection.close()
+
+        with self.assertRaises(PlannerStoreUnavailable):
+            PlannerStore(self.dir)
+
+
+class TheResolutionTableHoldsOnlyAFailedStep(MigrationHarness):
+    """Storage is the backstop, not a second opinion.
+
+    The service refuses every non-`failed` task before it writes, and
+    `RESOLVABLE_TASK_STATES` is the one-word list it checks against. This class
+    asserts the *column* refuses too, so the promise does not depend on the
+    service being the only writer. An earlier draft listed all three terminal
+    states here, which would have let storage advertise an acknowledged
+    `interrupted` or `cancelled` step months before any phase existed for one.
+    """
+
+    def _row(self, state):
+        return (
+            "res_0000000000000000000000000", "plan_x", "disp_x", "task_x",
+            "alpha", "acknowledged", state, None, "user", "local_call",
+            "2026-08-23T00:00:00Z",
+        )
+
+    def setUp(self):
+        import sqlite3
+
+        super().setUp()
+        # Build the schema once and let the store go, then hold one raw
+        # connection. Re-opening `PlannerStore` per subTest deadlocked against
+        # its own lock and surfaced as "database is locked", which would have
+        # passed an `assertRaises(sqlite3.Error)` for entirely the wrong reason.
+        PlannerStore(self.dir)
+        self.connection = sqlite3.connect(self.dir / "planner.sqlite3")
+        self.addCleanup(self.connection.close)
+        # The foreign keys point at rows this unit test has no reason to build;
+        # what is under test is the CHECK, so they are left off deliberately.
+        self.connection.execute("PRAGMA foreign_keys = OFF")
+
+    def _connection(self):
+        return self.connection
+
+    _INSERT = (
+        "INSERT INTO planner_step_resolutions (resolution_id, planner_request_id, "
+        "dispatch_id, task_id, project_id, resolution, resolved_task_state, note, "
+        "actor, source, recorded_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+    )
+
+    def test_a_failed_resolution_is_accepted(self):
+        self.connection.execute(self._INSERT, self._row("failed"))
+        self.connection.commit()
+        self.assertEqual(
+            self.connection.execute(
+                "SELECT COUNT(*) FROM planner_step_resolutions"
+            ).fetchone()[0],
+            1,
+        )
+
+    def test_every_other_terminal_state_is_refused_by_the_column(self):
+        import sqlite3
+
+        for state in ("interrupted", "cancelled", "completed", "running", "queued", ""):
+            with self.subTest(state=state):
+                with self.assertRaises(sqlite3.IntegrityError):
+                    self.connection.execute(self._INSERT, self._row(state))
+
+    def test_the_resolution_word_is_also_a_closed_column(self):
+        import sqlite3
+
+        for word in ("retry", "reopen", "accepted", "succeeded", "approve"):
+            with self.subTest(resolution=word):
+                row = list(self._row("failed"))
+                row[5] = word
+                with self.assertRaises(sqlite3.IntegrityError):
+                    self.connection.execute(self._INSERT, tuple(row))
+
+    def test_storage_and_the_service_admit_the_same_one_state(self):
+        """Neither layer may drift ahead of the other."""
+        from cofferdam.workstation.planner.dispatch import RESOLVABLE_TASK_STATES
+
+        self.assertEqual(RESOLVABLE_TASK_STATES, ("failed",))
+        schema = self.connection.execute(
+            "SELECT sql FROM sqlite_master WHERE name = 'planner_step_resolutions'"
+        ).fetchone()[0]
+        # Comment lines dropped: the prose legitimately names the states the
+        # column excludes, and searching it would assert about the explanation
+        # rather than about the constraint.
+        clauses = [
+            line.strip() for line in schema.splitlines()
+            if not line.strip().startswith("--")
+        ]
+        rendered = " ".join(clauses)
+        self.assertIn("CHECK (resolved_task_state = 'failed')", rendered)
+        for forbidden in ("interrupted", "cancelled", "completed"):
+            self.assertNotIn(forbidden, rendered, forbidden)
