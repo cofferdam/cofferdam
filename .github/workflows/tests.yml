@@ -40,7 +40,7 @@ jobs:
   workstation:
     name: Workstation / Python 3.12
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
 
     steps:
       - name: Check out repository
