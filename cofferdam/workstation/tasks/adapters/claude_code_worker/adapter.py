@@ -57,11 +57,19 @@ import re
 import subprocess
 import threading
 import time
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from ....worker import checks, journal, sandbox, session, worktree
-from ...models import EVENT_PROGRESS, MAX_OUTPUT_CHARS, bounded_text
+from ...models import (
+    EVENT_PROGRESS,
+    EVIDENCE_ARTIFACT,
+    EVIDENCE_PROCESS,
+    MAX_OUTPUT_CHARS,
+    EvidenceReference,
+    bounded_text,
+)
 from ..protocol import (
     AdapterCapabilities,
     AdapterEvent,
@@ -293,9 +301,10 @@ class ClaudeCodeWorkerAdapter(TaskAdapter):
         # credential and must not be serialized behind it.
         try:
             with session.held(self._state_dir):
-                result, failure = self._run(context.task_id, plan, payload)
+                run = self._run(context.task_id, plan, payload)
         except session.WorkerSessionUnavailable as exc:
-            result, failure = None, ("worker_session_busy", str(exc))
+            run = WorkerRun(failure=("worker_session_busy", str(exc)))
+        result, failure = run.parsed, run.failure
         elapsed_ms = int((time.time() - started) * 1000)
         # Recorded for a failed worker too. "The worker ran and did not finish"
         # and "the worker never ran" are different facts, and recovery is the
@@ -306,7 +315,9 @@ class ClaudeCodeWorkerAdapter(TaskAdapter):
         )
 
         if failure is not None:
-            return self._outcome(context, tree, None, failure, elapsed_ms, None, None)
+            return self._outcome(
+                context, tree, None, failure, elapsed_ms, None, None, run
+            )
 
         # -- phase two: the project's own checks, in a namespace with no
         # -- credential and no network. Cofferdam runs this; the worker could
@@ -331,7 +342,7 @@ class ClaudeCodeWorkerAdapter(TaskAdapter):
         note(journal.PHASE_COMMITTED, commit=commit)
 
         return self._outcome(
-            context, tree, result, commit_failure, elapsed_ms, check, commit
+            context, tree, result, commit_failure, elapsed_ms, check, commit, run
         )
 
     def _note(self, context: TaskContext):
@@ -382,8 +393,14 @@ class ClaudeCodeWorkerAdapter(TaskAdapter):
 
     def _run(
         self, task_id: str, plan: sandbox.SandboxPlan, payload: str
-    ) -> Tuple[Optional[Dict[str, Any]], Optional[Tuple[str, str]]]:
-        """Launch, feed stdin, wait. Returns ``(parsed_result, failure)``."""
+    ) -> "WorkerRun":
+        """Launch, feed stdin, wait. Returns everything the run can be judged on.
+
+        Used to return ``(parsed, failure)`` and drop the rest on the floor. The
+        exit status and stderr are now carried out on **every** path, including
+        the successful-parse one where they used to be discarded — that discard
+        is what made a real production failure permanently undiagnosable.
+        """
         try:
             process = subprocess.Popen(
                 list(plan.argv),
@@ -397,7 +414,8 @@ class ClaudeCodeWorkerAdapter(TaskAdapter):
                 env={"PATH": "/usr/bin:/bin"},
             )
         except OSError as exc:
-            return None, ("worker_launch_failed", str(exc))
+            # Nothing launched, so there is no exit status and no stderr to keep.
+            return WorkerRun(failure=("worker_launch_failed", str(exc)))
 
         with self._lock:
             self._processes[task_id] = process
@@ -406,16 +424,35 @@ class ClaudeCodeWorkerAdapter(TaskAdapter):
             stdout, stderr = process.communicate(payload, timeout=self._timeout)
         except subprocess.TimeoutExpired:
             self._terminate(process)
-            return None, ("worker_timeout", f"the worker did not finish in {int(self._timeout)}s")
+            return WorkerRun(
+                failure=(
+                    "worker_timeout",
+                    f"the worker did not finish in {int(self._timeout)}s",
+                ),
+                returncode=process.returncode,
+            )
         finally:
             with self._lock:
                 self._processes.pop(task_id, None)
+
+        # Read once, here, so every return below carries the same facts. The
+        # exit status is Cofferdam's own observation of its own child; it is
+        # recorded rather than used to decide anything, because a CLI that
+        # exits non-zero *and* prints a usable envelope is describing its
+        # result in the envelope.
+        returncode = process.returncode
+        excerpt, stderr_chars = _stderr_excerpt(stderr)
 
         with self._lock:
             was_cancelled = task_id in self._cancelled
             self._cancelled.discard(task_id)
         if was_cancelled:
-            return None, ("worker_cancelled", "the worker was cancelled")
+            return WorkerRun(
+                failure=("worker_cancelled", "the worker was cancelled"),
+                returncode=returncode,
+                stderr_excerpt=excerpt,
+                stderr_chars=stderr_chars,
+            )
 
         parsed = _parse_result(stdout)
         if parsed is None:
@@ -426,15 +463,30 @@ class ClaudeCodeWorkerAdapter(TaskAdapter):
             # explains why a non-auth failure must never be relabelled this way.
             auth = session.classify_auth_failure(combined)
             if auth is not None:
-                return None, (
-                    "worker_auth_required",
-                    _scrub(session.SENTENCES.get(auth, combined))[:500],
+                return WorkerRun(
+                    failure=(
+                        "worker_auth_required",
+                        _scrub(session.SENTENCES.get(auth, combined))[:500],
+                    ),
+                    returncode=returncode,
+                    stderr_excerpt=excerpt,
+                    stderr_chars=stderr_chars,
                 )
-            return None, (
-                "worker_envelope_invalid",
-                _scrub(combined or "the worker produced no readable result")[:500],
+            return WorkerRun(
+                failure=(
+                    "worker_envelope_invalid",
+                    _scrub(combined or "the worker produced no readable result")[:500],
+                ),
+                returncode=returncode,
+                stderr_excerpt=excerpt,
+                stderr_chars=stderr_chars,
             )
-        return parsed, None
+        return WorkerRun(
+            parsed=parsed,
+            returncode=returncode,
+            stderr_excerpt=excerpt,
+            stderr_chars=stderr_chars,
+        )
 
     def _terminate(self, process: subprocess.Popen) -> None:
         """Stop one worker. ``--die-with-parent`` covers what this misses."""
@@ -489,6 +541,7 @@ class ClaudeCodeWorkerAdapter(TaskAdapter):
         elapsed_ms: int,
         check: Optional["checks.CheckResult"] = None,
         commit: Optional[str] = None,
+        run: Optional["WorkerRun"] = None,
     ) -> AdapterOutcome:
         """Turn what happened into events and one requested state.
 
@@ -497,6 +550,13 @@ class ClaudeCodeWorkerAdapter(TaskAdapter):
         read by Cofferdam running Git, and is reported separately. PR1f is what
         reconciles the two; this method's job is to keep them from being mixed up
         before it can.
+
+        **Every event this method builds is built before any branch returns.**
+        That ordering is the fix: the previous version appended the observation
+        and check events *after* the ``is_error`` return, so a worker that
+        errored erased three and a half minutes of host-owned checking that had
+        already happened. What Cofferdam looked at does not become unknown
+        because the thing it was looking at failed.
         """
         observed = _observe(tree)
         events: List[AdapterEvent] = [
@@ -506,6 +566,30 @@ class ClaudeCodeWorkerAdapter(TaskAdapter):
                 detail=f"{elapsed_ms}ms",
             ).bounded()
         ]
+
+        diagnostics = _diagnostic_event(run) if run is not None else None
+        if diagnostics is not None:
+            events.append(diagnostics)
+
+        # Cofferdam's own observations, recorded on **every** path from here.
+        # `_observe` reads Git and the check already ran; neither answer depends
+        # on whether the worker's envelope says it succeeded.
+        events.append(
+            AdapterEvent(
+                event_type=EVENT_PROGRESS, text=_observation_line(observed)
+            ).bounded()
+        )
+        if check is not None:
+            events.append(
+                AdapterEvent(
+                    event_type=EVENT_PROGRESS,
+                    text=(
+                        f"Cofferdam ran {check.check} in a credential-free "
+                        f"sandbox: {'exited 0' if check.exit_zero else 'did not exit 0'}."
+                    ),
+                    detail=check.failure,
+                ).bounded()
+            )
 
         if failure is not None:
             code, message = failure
@@ -529,6 +613,10 @@ class ClaudeCodeWorkerAdapter(TaskAdapter):
             # how PR1f's validation saw `worker_reported_error: Failed to
             # authenticate`. Classified here too, or the one failure a person can
             # actually fix would keep arriving labelled as the model's mistake.
+            #
+            # Checked before the subtype sentence below, and that order is the
+            # rule: a specific, actionable classification is never displaced by
+            # the generic diagnostic improvement.
             auth = session.classify_auth_failure(str(summary or ""))
             if auth is not None:
                 return AdapterOutcome(
@@ -543,27 +631,12 @@ class ClaudeCodeWorkerAdapter(TaskAdapter):
                 events=tuple(events),
                 requested_state="failed",
                 failure_code="worker_reported_error",
-                failure_message=(
-                    bounded_text(_scrub(summary), 1000) or "the worker reported an error"
-                ),
+                # Names the CLI's own error word when the worker wrote no text.
+                # The generic sentence survives only for an envelope that really
+                # carried nothing.
+                failure_message=_error_sentence(_error_subtype(result), summary),
             )
 
-        events.append(
-            AdapterEvent(
-                event_type=EVENT_PROGRESS, text=_observation_line(observed)
-            ).bounded()
-        )
-        if check is not None:
-            events.append(
-                AdapterEvent(
-                    event_type=EVENT_PROGRESS,
-                    text=(
-                        f"Cofferdam ran {check.check} in a credential-free "
-                        f"sandbox: {'exited 0' if check.exit_zero else 'did not exit 0'}."
-                    ),
-                    detail=check.failure,
-                ).bounded()
-            )
         return AdapterOutcome(
             events=tuple(events),
             requested_state="completed",
@@ -604,12 +677,237 @@ def delivered_prompt(payload: str) -> str:
     return prompt if separator else payload
 
 
+#: How much of the worker's stderr is kept. Small on purpose.
+#:
+#: This is a *diagnostic excerpt*, not a log. The CLI's structured envelope is
+#: the thing that names a bounded error, and stderr is the fallback for the case
+#: where it does not — so what is needed is enough text to recognise a failure
+#: mode, not a transcript. The tail is kept rather than the head: a process that
+#: dies says why on its way out.
+MAX_STDERR_CHARS = 500
+
+#: Evidence on an adapter event is stamped ``adapter_reported`` by the core no
+#: matter what this module writes. Naming the source it *would* claim keeps the
+#: rows honest if that ever changes, and keeps the constant in one place.
+EVIDENCE_PROCESS_SOURCE = "adapter_reported"
+
+#: Task Core keeps at most ``MAX_EVIDENCE_ITEMS`` (8) rows per event. Bounded
+#: here too so the trim is this module's decision rather than a silent drop of
+#: whichever rows happened to sort last.
+_MAX_DIAGNOSTIC_ROWS = 8
+
+#: What each bounded CLI error subtype means, in a sentence a person can act on.
+#:
+#: The map exists because the subtype alone is a machine word — a durable
+#: ``error_max_turns`` is worth far more than "the worker reported an error",
+#: but it is still not a sentence. An unknown subtype is **not** an error here:
+#: it is named verbatim by :func:`_error_sentence`, because the whole defect
+#: this fixes was a build deciding that a fact it did not recognise was a fact
+#: not worth keeping.
+_ERROR_SUBTYPE_SENTENCES: Dict[str, str] = {
+    "error_max_turns": (
+        "the worker used all the turns it was allowed and stopped before "
+        "finishing"
+    ),
+    "error_max_budget": (
+        "the worker reached the cost ceiling for one step and stopped before "
+        "finishing"
+    ),
+    "error_during_execution": "the worker stopped on an error while running",
+}
+
+
+@dataclass(frozen=True)
+class WorkerRun:
+    """One CLI invocation, as Cofferdam saw it from the outside.
+
+    Introduced because the adapter used to answer "what happened" from the
+    envelope alone and threw the rest away. The real production failure that
+    motivated this — a valid envelope carrying ``is_error`` and no result text —
+    was undiagnosable afterwards not because the information did not exist but
+    because nothing carried it this far.
+
+    Every field is bounded or a small scalar. The envelope is **not** stored
+    wholesale and neither is stderr; ``stderr_excerpt`` is the scrubbed tail and
+    ``stderr_chars`` records how much there was, so "we kept 500 of 40000" is
+    itself visible rather than a silent truncation.
+    """
+
+    parsed: Optional[Dict[str, Any]] = None
+    failure: Optional[Tuple[str, str]] = None
+    returncode: Optional[int] = None
+    stderr_excerpt: Optional[str] = None
+    stderr_chars: int = 0
+
+
+def _stderr_excerpt(stderr: Optional[str]) -> Tuple[Optional[str], int]:
+    """A scrubbed, hard-bounded tail of stderr, and how much there was.
+
+    Returns ``(excerpt, original_length)``. The length is returned separately so
+    a reader can tell a short stderr from a truncated one — an excerpt that
+    silently stands in for forty kilobytes is a worse record than no excerpt.
+
+    Scrubbed **before** truncation, so a credential straddling the cut cannot
+    survive as a fragment that the pattern no longer matches.
+    """
+    if not stderr:
+        return None, 0
+    original = len(stderr)
+    cleaned = _scrub(stderr) or ""
+    cleaned = cleaned.strip()
+    if not cleaned:
+        return None, original
+    if len(cleaned) > MAX_STDERR_CHARS:
+        # The tail, not the head: a process explains itself as it dies.
+        cleaned = "..." + cleaned[-(MAX_STDERR_CHARS - 3):]
+    return bounded_text(cleaned, MAX_STDERR_CHARS), original
+
+
+def _envelope_field(parsed: Optional[Dict[str, Any]], key: str) -> Optional[Any]:
+    """One provider field, or ``None``. Never raises on a surprising envelope."""
+    if not isinstance(parsed, dict):
+        return None
+    value = parsed.get(key)
+    return None if value is None else value
+
+
+def _error_subtype(parsed: Optional[Dict[str, Any]]) -> Optional[str]:
+    """The CLI's bounded error word, if it sent one.
+
+    Bounded to a label length and rejected if it is not a string: this value
+    reaches a failure message and an evidence row, and a provider is not
+    permitted to decide how long either of those is.
+    """
+    subtype = _envelope_field(parsed, "subtype")
+    if not isinstance(subtype, str):
+        return None
+    subtype = subtype.strip()
+    return subtype[:60] if subtype else None
+
+
+def _error_sentence(subtype: Optional[str], summary: Optional[str]) -> str:
+    """The durable failure message for an ``is_error`` envelope.
+
+    Order matters. The worker's own words win when it wrote any, because they
+    are the most specific thing available. Failing that the subtype is turned
+    into a sentence, and failing *that* the old generic string is still the
+    honest answer — there really was nothing else.
+
+    What this must never do is quietly drop back to the generic sentence while
+    holding a subtype, which is exactly what the previous build did.
+    """
+    text = bounded_text(_scrub(summary), 1000)
+    if text:
+        return text
+    if subtype:
+        known = _ERROR_SUBTYPE_SENTENCES.get(subtype)
+        # Named either way. An unrecognised subtype is still evidence.
+        return f"{known} ({subtype})" if known else (
+            f"the worker reported an error the CLI called {subtype}"
+        )
+    return "the worker reported an error"
+
+
+def _diagnostic_event(run: "WorkerRun") -> Optional[AdapterEvent]:
+    """What the CLI reported about its own run, as bounded evidence.
+
+    Emitted on **every** path that got as far as launching a process, including
+    the ones that end in failure — the failing paths are the ones that need it.
+
+    These rows are *claims*: the numbers come from the provider's envelope, and
+    the core stamps everything on an event as ``adapter_reported``. The exit
+    status is Cofferdam's own observation and is deliberately carried here
+    anyway rather than promoted through ``observations``, because that channel
+    is forced to the worktree domain and a process exit status is not a worktree
+    observation. Under-claiming costs nothing; mislabelling a domain would.
+    """
+    parsed = run.parsed
+    rows: List[EvidenceReference] = []
+
+    if run.returncode is not None:
+        rows.append(
+            EvidenceReference(
+                evidence_type=EVIDENCE_PROCESS,
+                source=EVIDENCE_PROCESS_SOURCE,
+                operation="worker exit status",
+                result=str(run.returncode),
+            )
+        )
+
+    subtype = _error_subtype(parsed)
+    if subtype is not None:
+        rows.append(
+            EvidenceReference(
+                evidence_type=EVIDENCE_PROCESS,
+                source=EVIDENCE_PROCESS_SOURCE,
+                operation="cli error subtype",
+                result=subtype,
+            )
+        )
+
+    if parsed is not None:
+        rows.append(
+            EvidenceReference(
+                evidence_type=EVIDENCE_PROCESS,
+                source=EVIDENCE_PROCESS_SOURCE,
+                operation="cli is_error",
+                result="true" if parsed.get("is_error") else "false",
+            )
+        )
+
+    for key, operation, unit in (
+        ("num_turns", "cli turns used", ""),
+        ("duration_ms", "cli duration", "ms"),
+        ("total_cost_usd", "cli cost", " usd"),
+    ):
+        value = _envelope_field(parsed, key)
+        # Scalars only. A provider that answers with a dict or a list here is
+        # describing something this record has no shape for, and guessing at it
+        # is how a bounded field becomes a blob.
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            continue
+        rows.append(
+            EvidenceReference(
+                evidence_type=EVIDENCE_PROCESS,
+                source=EVIDENCE_PROCESS_SOURCE,
+                operation=operation,
+                result=f"{value}{unit}"[:60],
+            )
+        )
+
+    rows.append(
+        EvidenceReference(
+            evidence_type=EVIDENCE_ARTIFACT,
+            source=EVIDENCE_PROCESS_SOURCE,
+            operation="worker stderr",
+            result=(
+                f"{run.stderr_chars} chars" if run.stderr_chars else "none"
+            ),
+        )
+    )
+
+    if not rows:
+        return None
+    return AdapterEvent(
+        event_type=EVENT_PROGRESS,
+        text="Cofferdam recorded what the worker CLI reported about its own run.",
+        # The excerpt rides in `detail`, which `bounded()` caps independently of
+        # anything decided here.
+        detail=run.stderr_excerpt,
+        evidence=tuple(rows[:_MAX_DIAGNOSTIC_ROWS]),
+    ).bounded()
+
+
 #: Shapes a provider credential takes, scrubbed from anything Cofferdam stores.
 #:
 #: Layer three, and the smallest of the three. The worker has no way to *send*
 #: a credential, but its final message is the one channel that leaves the
 #: namespace by design — so the text is filtered before it is persisted. This is
 #: defence in depth over a per-dispatch credential copy, not the boundary.
+#:
+#: Applied to the stderr excerpt too, and that is new: stderr never used to be
+#: stored at all on a path where the envelope parsed, so this filter had one
+#: caller and now has two.
 _SECRET_PATTERNS = (
     re.compile(r"sk-ant-[A-Za-z0-9_\-]{8,}"),
     re.compile(r"\bsk-[A-Za-z0-9]{20,}"),
