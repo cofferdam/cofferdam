@@ -61,6 +61,9 @@ from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 from . import session
+from ..tasks.identity import valid_task_id
+from ..tasks.projects import valid_project_id
+from .worktree import WORKTREES_DIRNAME
 
 #: The containment program. One name, not configurable, for the reason the CLI
 #: adapter gives about its own executable: a configurable program name is an
@@ -202,12 +205,35 @@ def build_plan(
     cli_directory: Path,
     command: Tuple[str, ...],
     session_config: Path,
+    project_id: str,
+    task_id: str,
+    state_dir: Path,
 ) -> SandboxPlan:
     """The complete contained command line, every element decided here.
 
     ``command`` is the interior argument vector — built by the worker adapter's
     own code-owned profile module, never by a caller — and it is appended after
     the containment arguments so nothing in it can add a bind.
+
+    ``project_id``, ``task_id`` and ``state_dir`` are the dispatch's identity and
+    are **required**. The worktree is re-derived from them and a mismatch is
+    refused, which is what makes the never-bind exception below say *this
+    dispatch's worktree* rather than *a directory shaped like one*: the launcher
+    does not get to nominate which project's or which task's worktree it mounts,
+    because the answer is recomputed from ids it did not choose.
+
+    They are required rather than optional on purpose. The invariant this
+    function enforces is not "the path looks like some Cofferdam worktree" — it
+    is "the path is the worktree derived for *this* project and *this* task
+    under *this* state root". An optional identity would let a later caller fall
+    back to the structural half alone, which is the weaker of the two and was
+    never the guarantee. There is no mode of this function that skips the
+    derivation.
+
+    ``state_dir`` is an input to that derivation and never becomes a bind. It is
+    not a location this function mounts; it is the root the expected location is
+    computed from, so supplying a different one makes the plan fail rather than
+    expose anything new. A test asserts its absence from the vector.
 
     Three properties this construction has, which a test asserts:
 
@@ -231,6 +257,25 @@ def build_plan(
     session_config = Path(session_config).resolve()
     if not worktree.is_dir():
         raise SandboxUnavailable("the authorized worktree is not a directory")
+    # Import-local: `worktree` is a parameter name in this scope, so the module
+    # cannot be bound at the top of the file without shadowing it.
+    from .worktree import WorktreeError, worktree_path
+
+    try:
+        expected = worktree_path(Path(state_dir), project_id, task_id).resolve()
+    except WorktreeError as exc:
+        raise SandboxUnavailable(
+            "that is not a dispatch identity a worktree can be derived from",
+            detail=exc.detail or str(exc),
+        )
+    if worktree != expected:
+        # Cross-project, cross-task and cross-state-root substitution, all
+        # refused by derivation rather than by comparison against something the
+        # caller supplied. This runs on every build; there is no path around it.
+        raise SandboxUnavailable(
+            "the worktree is not the one this dispatch's identity derives to",
+            detail=f"{project_id}/{task_id}",
+        )
     if not session_config.is_dir():
         raise SandboxUnavailable(
             "Cofferdam's Claude worker session directory does not exist"
@@ -310,6 +355,52 @@ def _is_session_config(path: str) -> bool:
     )
 
 
+def _is_worker_worktree(path: object) -> bool:
+    """Whether a path *is* a Cofferdam-owned worker worktree, structurally.
+
+    The second deliberate exception to :data:`NEVER_BIND`, and it exists for the
+    same reason the first one does: the directory the worker must write in is
+    created by Cofferdam **underneath** a root that is otherwise forbidden.
+    ``worktree.prepare`` puts it at
+    ``<state>/worker-worktrees/<project id>/<task id>``, `state` is never-bind
+    because it holds the planner and task databases, the phase journals and
+    every other project's worktree — and the one directory this dispatch is
+    supposed to write in was being refused along with all of it. The first real
+    worker on this host died here, before bubblewrap was ever invoked.
+
+    Recognised by **code-owned structure**, never by being the value that was
+    passed in. Three things must all hold, and each one is doing work:
+
+    * the grandparent component is exactly :data:`~.worktree.WORKTREES_DIRNAME`,
+      a module constant — so `state`, `state/planner`, `state/tasks`,
+      `state/workspace` and `state/secrets` are not worktrees and never match;
+    * the parent is a **valid project id** under the same closed grammar the
+      registry uses;
+    * the leaf is a **valid task id**.
+
+    So the exception cannot be widened by nominating a directory. ``state``
+    itself fails, the worktrees root itself fails, a project directory with no
+    task under it fails, anything *deeper* than a task directory fails, and a
+    traversal component fails because ``..`` is not a valid id. It admits
+    exactly the shape Cofferdam's own code produces, and admits it wherever that
+    shape legitimately appears — which is what keeps this from being a second
+    hard-coded host path.
+
+    What this does **not** claim: that the worktree belongs to the dispatch
+    being launched. That is a different question and it is answered where the
+    answer exists — ``build_plan`` re-derives the path from the ids it was given
+    and refuses a mismatch. Keeping the two apart is the point: this function
+    says *this is a worker worktree*, and the caller says *and it is mine*.
+    """
+    parts = Path(path).parts
+    return (
+        len(parts) >= 3
+        and parts[-3] == WORKTREES_DIRNAME
+        and valid_project_id(parts[-2])
+        and valid_task_id(parts[-1])
+    )
+
+
 def _assert_contained(plan: SandboxPlan) -> None:
     """Check the built vector against the invariants, before it is ever run.
 
@@ -319,9 +410,24 @@ def _assert_contained(plan: SandboxPlan) -> None:
     """
     bound = plan.bound_host_paths()
     session_config = str(plan.session_config)
+    worktree_path = str(plan.worktree)
     for forbidden in NEVER_BIND:
         for path in bound:
             if path == forbidden or path.startswith(forbidden.rstrip("/") + "/"):
+                if path == worktree_path and _is_worker_worktree(path):
+                    # The second deliberate exception, and it is the same shape
+                    # as the one below: the worker's own isolated worktree is
+                    # created by Cofferdam under `state`, which is never-bind
+                    # because of everything *else* it holds. Binding exactly one
+                    # `worker-worktrees/<project>/<task>` directory exposes none
+                    # of the databases, journals, secrets or other projects.
+                    #
+                    # Both halves are required. `_is_worker_worktree` proves the
+                    # path has the code-owned shape; `path == worktree_path`
+                    # proves it is *this plan's* worktree rather than some other
+                    # bind that happens to look like one. `build_plan` has
+                    # already proved that path is the one its ids derive to.
+                    continue
                 if path == session_config and _is_session_config(path):
                     # The one deliberate exception, and it is deliberately
                     # narrow. ``state`` is on the never-bind list because it

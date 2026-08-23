@@ -35,6 +35,7 @@ from unittest import mock
 from cofferdam.workstation.publisher import credential, github, remote, service
 from cofferdam.workstation.publisher.service import GitPublisher
 from cofferdam.workstation.worker import sandbox, session, worktree
+from cofferdam.workstation.worker import worktree as worktree_module
 
 FAKE_TOKEN = "github_pat_11FAKESENTINEL_DoNotExfiltrate0123456789abcdef"
 WORKER_EMAIL = "worker@cofferdam.local"
@@ -45,6 +46,36 @@ def git(repo: Path, *arguments: str) -> str:
         ["git", "-c", "user.name=t", "-c", "user.email=t@t", *arguments],
         cwd=repo, capture_output=True, text=True, check=True,
     ).stdout.strip()
+
+
+# -- one dispatch identity for every plan this file builds ---------------------
+#
+# `sandbox.build_plan` requires `project_id`, `task_id` and `state_dir` and
+# re-derives the worktree from them, so a test cannot hand it a bare directory
+# any more than production can. These tests are about binds, environment and
+# credentials rather than about identity — the identity rules are pinned in
+# `tests/test_worker_containment.py` — so they name one real identity here and
+# build the worktree the way `worktree.prepare` would.
+
+PLAN_PROJECT = "alpha"
+PLAN_TASK = "task_01m0p36ca3wegn9jv9eb668v38"
+
+
+def derived_worktree(state_dir: Path) -> Path:
+    """The worktree path production would derive, created so it can be bound."""
+    path = worktree_module.worktree_path(Path(state_dir), PLAN_PROJECT, PLAN_TASK)
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def plan_over(state_dir: Path, **kwargs):
+    """`sandbox.build_plan` with this file's identity supplied explicitly."""
+    return sandbox.build_plan(
+        project_id=PLAN_PROJECT,
+        task_id=PLAN_TASK,
+        state_dir=Path(state_dir),
+        **kwargs,
+    )
 
 
 class PublisherHarness(unittest.TestCase):
@@ -200,11 +231,10 @@ class TheWorkerNeverSeesThePublisherToken(PublisherHarness):
 
     def test_the_claude_namespace_does_not_bind_the_publisher_directory(self):
         config = session.prepare(self.state_dir)
-        work = self.dir / "work"
-        work.mkdir()
+        work = derived_worktree(self.state_dir)
         with mock.patch.object(sandbox, "find_bwrap", return_value=Path("/usr/bin/bwrap")):
-            plan = sandbox.build_plan(
-                worktree=work, cli_directory=Path("/usr"),
+            plan = plan_over(
+                self.state_dir, worktree=work, cli_directory=Path("/usr"),
                 command=("/bin/true",), session_config=config,
             )
         publisher = str(credential.publisher_root(self.state_dir))
@@ -221,10 +251,9 @@ class TheWorkerNeverSeesThePublisherToken(PublisherHarness):
     def test_the_token_is_absent_from_the_worker_namespace_when_it_runs(self):
         """Non-vacuous: a real contained process looks for it and cannot find it."""
         config = session.prepare(self.state_dir)
-        work = self.dir / "work"
-        work.mkdir()
-        plan = sandbox.build_plan(
-            worktree=work, cli_directory=Path("/usr"),
+        work = derived_worktree(self.state_dir)
+        plan = plan_over(
+            self.state_dir, worktree=work, cli_directory=Path("/usr"),
             command=(
                 "/bin/sh", "-c",
                 "cat " + str(self.token_path) + " 2>&1; "
@@ -242,8 +271,7 @@ class TheWorkerNeverSeesThePublisherToken(PublisherHarness):
     def test_the_token_is_absent_from_the_check_namespace(self):
         from cofferdam.workstation.worker import checks
 
-        work = self.dir / "work"
-        work.mkdir()
+        work = derived_worktree(self.state_dir)
         (work / "look.py").write_text(
             "import os\n"
             f"for p in ({str(self.token_path)!r},):\n"
@@ -268,8 +296,7 @@ class TheWorkerNeverSeesThePublisherToken(PublisherHarness):
         """
         from cofferdam.workstation.worker import checks
 
-        work = self.dir / "work"
-        work.mkdir()
+        work = derived_worktree(self.state_dir)
         with mock.patch.object(
             checks.shutil, "which", return_value="/usr/bin/bwrap"
         ):

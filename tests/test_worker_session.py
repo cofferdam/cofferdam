@@ -33,11 +33,42 @@ from unittest import mock
 from cofferdam.workstation.tasks.adapters.claude_code_worker import adapter as worker_adapter
 from cofferdam.workstation.tasks.adapters.claude_code_worker import cli
 from cofferdam.workstation.worker import auth, sandbox, session
+from cofferdam.workstation.worker import worktree as worktree_module
 
 FAKE_TOKEN = "sk-ant-oat01-FAKESENTINEL-DO-NOT-EXFILTRATE-8W3Q"
 FAKE_CREDENTIAL = json.dumps(
     {"claudeAiOauth": {"accessToken": FAKE_TOKEN, "refreshToken": "R-FAKE-9Z1"}}
 )
+
+
+# -- one dispatch identity for every plan this file builds ---------------------
+#
+# `sandbox.build_plan` requires `project_id`, `task_id` and `state_dir` and
+# re-derives the worktree from them, so a test cannot hand it a bare directory
+# any more than production can. These tests are about binds, environment and
+# credentials rather than about identity — the identity rules are pinned in
+# `tests/test_worker_containment.py` — so they name one real identity here and
+# build the worktree the way `worktree.prepare` would.
+
+PLAN_PROJECT = "alpha"
+PLAN_TASK = "task_01m0p36ca3wegn9jv9eb668v38"
+
+
+def derived_worktree(state_dir: Path) -> Path:
+    """The worktree path production would derive, created so it can be bound."""
+    path = worktree_module.worktree_path(Path(state_dir), PLAN_PROJECT, PLAN_TASK)
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def plan_over(state_dir: Path, **kwargs):
+    """`sandbox.build_plan` with this file's identity supplied explicitly."""
+    return sandbox.build_plan(
+        project_id=PLAN_PROJECT,
+        task_id=PLAN_TASK,
+        state_dir=Path(state_dir),
+        **kwargs,
+    )
 
 
 class SessionHarness(unittest.TestCase):
@@ -95,11 +126,10 @@ class TheOperatorCredentialIsNeverCopied(SessionHarness):
 
     def test_the_plan_never_binds_the_operator_session(self):
         config = self.sign_in()
-        work = self.dir / "work"
-        work.mkdir()
+        work = derived_worktree(self.state_dir)
         with mock.patch.object(sandbox, "find_bwrap", return_value=Path("/usr/bin/bwrap")):
-            plan = sandbox.build_plan(
-                worktree=work, cli_directory=Path("/usr"),
+            plan = plan_over(
+                self.state_dir, worktree=work, cli_directory=Path("/usr"),
                 command=("/bin/true",), session_config=config,
             )
         operator = os.path.expanduser("~/.claude")
@@ -121,12 +151,14 @@ class TheOperatorCredentialIsNeverCopied(SessionHarness):
         forbidden_root = Path(sandbox.NEVER_BIND[2])  # .../cofferdam/state
         state_dir = forbidden_root / "pr1g-regression"
         config = session.config_directory(state_dir)
-        work = self.dir / "work"
-        work.mkdir()
+        # Derived from the *same* forbidden root, and deliberately not created:
+        # `Path.is_dir` is stubbed below, so nothing is written under the real
+        # production state directory by this test.
+        work = worktree_module.worktree_path(state_dir, PLAN_PROJECT, PLAN_TASK)
         with mock.patch.object(sandbox, "find_bwrap", return_value=Path("/usr/bin/bwrap")):
             with mock.patch.object(Path, "is_dir", return_value=True):
-                plan = sandbox.build_plan(
-                    worktree=work, cli_directory=Path("/usr"),
+                plan = plan_over(
+                    state_dir, worktree=work, cli_directory=Path("/usr"),
                     command=("/bin/true",), session_config=config,
                 )
         self.assertIn(str(config), plan.bound_host_paths())
@@ -134,8 +166,7 @@ class TheOperatorCredentialIsNeverCopied(SessionHarness):
     def test_the_never_bind_exception_covers_only_the_config_leaf(self):
         """`state` itself, and everything else under it, is still refused."""
         forbidden_root = Path(sandbox.NEVER_BIND[2])
-        work = self.dir / "work"
-        work.mkdir()
+        work = derived_worktree(self.state_dir)
         for attempt in (
             forbidden_root,
             forbidden_root / "claude-worker",
@@ -149,8 +180,9 @@ class TheOperatorCredentialIsNeverCopied(SessionHarness):
                 ):
                     with mock.patch.object(Path, "is_dir", return_value=True):
                         with self.assertRaises(sandbox.SandboxUnavailable):
-                            sandbox.build_plan(
-                                worktree=work, cli_directory=Path("/usr"),
+                            plan_over(
+                                self.state_dir, worktree=work,
+                                cli_directory=Path("/usr"),
                                 command=("/bin/true",), session_config=attempt,
                             )
 
@@ -617,11 +649,10 @@ class NoFakeTokenReachesAnyReadSurface(SessionHarness):
 
     def test_the_sandbox_plan_carries_no_token(self):
         config = self.sign_in()
-        work = self.dir / "work"
-        work.mkdir()
+        work = derived_worktree(self.state_dir)
         with mock.patch.object(sandbox, "find_bwrap", return_value=Path("/usr/bin/bwrap")):
-            plan = sandbox.build_plan(
-                worktree=work, cli_directory=Path("/usr"),
+            plan = plan_over(
+                self.state_dir, worktree=work, cli_directory=Path("/usr"),
                 command=("/bin/true",), session_config=config,
             )
         rendered = " ".join(plan.argv) + json.dumps(plan.environment)
@@ -645,11 +676,10 @@ class ThePr1eBoundariesAreUnchanged(SessionHarness):
 
     def plan(self):
         config = self.sign_in()
-        work = self.dir / "work"
-        work.mkdir()
+        work = derived_worktree(self.state_dir)
         with mock.patch.object(sandbox, "find_bwrap", return_value=Path("/usr/bin/bwrap")):
-            return sandbox.build_plan(
-                worktree=work, cli_directory=Path("/usr"),
+            return plan_over(
+                self.state_dir, worktree=work, cli_directory=Path("/usr"),
                 command=("/bin/true",), session_config=config,
             )
 

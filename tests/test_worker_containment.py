@@ -225,6 +225,9 @@ class SandboxPlanIsBounded(ContainmentHarness):
             return tree, sandbox.build_plan(
                 worktree=tree.path, cli_directory=Path("/usr"),
                 command=("/bin/echo", "hello"), session_config=config,
+                # The identity of the dispatch this worktree was cut for.
+                project_id=tree.project_id, task_id=tree.task_id,
+                state_dir=self.state,
             )
 
     def test_only_the_worktree_and_the_claude_session_are_writable(self):
@@ -289,16 +292,38 @@ class SandboxPlanIsBounded(ContainmentHarness):
                 )
 
     def test_a_plan_that_would_expose_a_forbidden_path_is_refused(self):
-        """The check runs on every launch, not only in this test."""
+        """The check runs on every launch, not only in this test.
+
+        Two rules stop this now and both are asserted, because they fail at
+        different layers and a test that only reached the first would stop
+        proving the second. `build_plan` refuses because the path is not what
+        the dispatch identity derives to; `_assert_contained` refuses because
+        the path is under a never-bind root, and that is proved against a plan
+        built by hand so the derivation cannot be what rejected it.
+        """
         forbidden = Path(sandbox.NEVER_BIND[0])
         if not forbidden.exists():  # pragma: no cover - host dependent
             self.skipTest("that path does not exist on this host")
         config = session.prepare(self.dir / "state")
+        tree = self.cut(self.repo_a, "alpha")
+
         with self.assertRaises(sandbox.SandboxUnavailable):
             sandbox.build_plan(
                 worktree=forbidden, cli_directory=Path("/usr"),
                 command=("/bin/true",), session_config=config,
+                project_id=tree.project_id, task_id=tree.task_id,
+                state_dir=self.state,
             )
+
+        smuggled = sandbox.SandboxPlan(
+            worktree=forbidden,
+            cli_directory=Path("/usr"),
+            argv=("bwrap", "--bind", str(forbidden), "/work", "/bin/true"),
+            environment={},
+            session_config=config,
+        )
+        with self.assertRaises(sandbox.SandboxUnavailable):
+            sandbox._assert_contained(smuggled)
 
     def test_the_environment_is_built_by_selection(self):
         _, plan = self.plan()
@@ -311,13 +336,37 @@ class SandboxPlanIsBounded(ContainmentHarness):
         self.assertEqual(plan.interior_worktree, "/work")
 
     def test_the_plan_takes_no_caller_supplied_bind(self):
+        """The parameter list is the guard, and it moved once — deliberately.
+
+        `project_id`, `task_id` and `state_dir` were added so containment can
+        **re-derive** the worktree instead of trusting the one it was handed;
+        see `_is_worker_worktree`. They are identity, not location: none of them
+        is a path that becomes a bind, and the only path that does — `worktree`
+        — is now checked *against* them rather than accepted. So the list is
+        longer and the caller's authority over the vector is strictly smaller.
+
+        `state_dir` is the one to look at twice, because it is a path. It never
+        becomes a bind: it is an input to `worktree_path`, whose output must
+        equal the worktree already being bound, so supplying a different one
+        makes the plan fail rather than mount anything new.
+        """
         parameters = set(inspect.signature(sandbox.build_plan).parameters)
         self.assertEqual(
             parameters,
-            {"worktree", "cli_directory", "command", "session_config"},
+            {
+                "worktree", "cli_directory", "command", "session_config",
+                "project_id", "task_id", "state_dir",
+            },
         )
         for forbidden in ("binds", "extra_binds", "ro_binds", "policy", "profile"):
             self.assertNotIn(forbidden, parameters)
+
+    def test_the_state_directory_never_becomes_a_bind(self):
+        """It is an input to a derivation, not a location to mount."""
+        tree, plan = self.plan()
+        for bound in plan.bound_host_paths():
+            self.assertNotEqual(bound, str(self.state))
+            self.assertNotEqual(bound, str(self.state.resolve()))
 
 
 @unittest.skipUnless(sandbox.available()[0], "bubblewrap is not installed")
@@ -330,6 +379,8 @@ class SandboxActuallyContains(ContainmentHarness):
         plan = sandbox.build_plan(
             worktree=tree.path, cli_directory=Path("/usr"),
             command=("/bin/sh", "-c", script), session_config=config,
+            project_id=tree.project_id, task_id=tree.task_id,
+            state_dir=self.state,
         )
         result = subprocess.run(
             list(plan.argv), capture_output=True, text=True, timeout=60,
@@ -572,6 +623,252 @@ class WorkerAdapterBoundary(ContainmentHarness):
     def test_it_exposes_no_dispatch_or_replan_operation(self):
         for forbidden in ("dispatch", "replan", "plan", "merge", "deploy", "push_to_main"):
             self.assertFalse(hasattr(ClaudeCodeWorkerAdapter, forbidden))
+
+
+# -- the worktree lives under a never-bind root, and that is the real layout ---
+
+
+class TheWorkerWorktreeIsUnderANeverBindRoot(unittest.TestCase):
+    """The defect the first real production worker died on.
+
+    Cofferdam creates the worker's isolated worktree at
+    ``<state>/worker-worktrees/<project>/<task>``. ``state`` is on
+    :data:`~sandbox.NEVER_BIND` because it holds the planner and task databases,
+    the phase journals and every other project's worktree — so the containment
+    validator refused the one directory the system had just built for this
+    dispatch, and the worker was refused before ``bwrap`` was invoked:
+
+        task_adapter_refused / the worker containment could not be built
+        detail: /home/nrgis/cofferdam/state
+
+    **Why every existing test passed while production failed.** ``NEVER_BIND``
+    is a tuple of absolute paths for this host. Every containment test builds
+    its state directory inside a ``TemporaryDirectory`` — ``/tmp/...`` — which is
+    under none of them, so the whole ``_assert_contained`` loop is a no-op and
+    the exception it needs is never reached. The session-config half of this
+    same bug was found the same way, by a live run rather than a test, and its
+    fix note says so; that regression started using a state directory *under* a
+    forbidden root, and this class does the same for the worktree half.
+
+    So these tests are deliberately rooted at ``NEVER_BIND`` rather than at a
+    temporary directory. Nothing is created on disk under it: ``Path.is_dir`` is
+    stubbed, exactly as the session regression does, because what is under test
+    is the *plan*, not the filesystem.
+    """
+
+    STUB_BWRAP = Path("/usr/bin/bwrap")
+    #: .../cofferdam/state — the same entry the production failure named.
+    FORBIDDEN_STATE = Path(sandbox.NEVER_BIND[2])
+
+    PROJECT = "cofferdam"
+    TASK = "task_01m0p23wpqs1km93zhy6g5st9k"
+
+    def build(self, *, worktree_path, state_dir=None, project=None, task=None):
+        """A plan over production-shaped paths. Touches no filesystem.
+
+        Identity is always supplied, because `build_plan` requires it. There is
+        no mode of this helper — or of the product — that builds a worker plan
+        without one.
+        """
+        state = Path(state_dir) if state_dir is not None else self.FORBIDDEN_STATE
+        with unittest.mock.patch.object(
+            sandbox, "find_bwrap", return_value=self.STUB_BWRAP
+        ):
+            with unittest.mock.patch.object(Path, "is_dir", return_value=True):
+                return sandbox.build_plan(
+                    worktree=worktree_path,
+                    cli_directory=Path("/usr"),
+                    command=("/bin/true",),
+                    session_config=session.config_directory(state),
+                    project_id=project or self.PROJECT,
+                    task_id=task or self.TASK,
+                    state_dir=state,
+                )
+
+    def smuggled_plan(self, worktree_path):
+        """A plan built by hand, bypassing `build_plan`'s derivation entirely.
+
+        This is how the never-bind rule is proved on its own. Going through
+        `build_plan` would be refused by the identity check first, which would
+        leave `_assert_contained` — the rule that actually protects `state` —
+        untested for every neighbour below.
+        """
+        return sandbox.SandboxPlan(
+            worktree=Path(worktree_path),
+            cli_directory=Path("/usr"),
+            argv=("bwrap", "--bind", str(worktree_path), "/work", "/bin/true"),
+            environment={},
+            session_config=session.config_directory(self.FORBIDDEN_STATE),
+        )
+
+    def production_worktree(self, project=None, task=None, state_dir=None):
+        """Derived by the same function the adapter uses. Never hand-written."""
+        return worktree.worktree_path(
+            Path(state_dir) if state_dir is not None else self.FORBIDDEN_STATE,
+            project or self.PROJECT,
+            task or self.TASK,
+        )
+
+    # -- A: the real production shape is accepted -------------------------
+
+    def test_the_system_derived_worktree_under_state_is_accepted(self):
+        """The regression. Refused outright before the fix."""
+        tree = self.production_worktree()
+        self.assertTrue(str(tree).startswith(str(self.FORBIDDEN_STATE) + "/"))
+        plan = self.build(worktree_path=tree)
+        self.assertIn(str(tree), plan.bound_host_paths())
+
+    def test_it_is_the_exact_path_the_failed_production_dispatch_used(self):
+        """Pinned against the real incident, not a lookalike."""
+        self.assertEqual(
+            str(self.production_worktree()),
+            "/home/nrgis/cofferdam/state/worker-worktrees/cofferdam/"
+            "task_01m0p23wpqs1km93zhy6g5st9k",
+        )
+
+    def test_the_worktree_and_the_session_are_still_the_only_writable_paths(self):
+        tree = self.production_worktree()
+        plan = self.build(worktree_path=tree)
+        writable = {
+            plan.argv[i + 1] for i, t in enumerate(plan.argv) if t == "--bind"
+        }
+        self.assertEqual(
+            writable,
+            {str(tree), str(session.config_directory(self.FORBIDDEN_STATE))},
+        )
+
+    def test_the_session_exception_still_behaves_as_before(self):
+        plan = self.build(worktree_path=self.production_worktree())
+        self.assertIn(
+            str(session.config_directory(self.FORBIDDEN_STATE)),
+            plan.bound_host_paths(),
+        )
+
+    # -- B: every neighbour under state stays refused ---------------------
+
+    def test_neighbours_under_state_are_still_refused(self):
+        for attempt in (
+            self.FORBIDDEN_STATE,
+            self.FORBIDDEN_STATE / "planner",
+            self.FORBIDDEN_STATE / "planner" / "planner.sqlite3",
+            self.FORBIDDEN_STATE / "tasks",
+            self.FORBIDDEN_STATE / "tasks" / "tasks.sqlite3",
+            self.FORBIDDEN_STATE / "workspace" / "workspace.sqlite3",
+            self.FORBIDDEN_STATE / "service-backups",
+            self.FORBIDDEN_STATE / "claude-worker",
+            # The worktrees root itself, and a project with no task under it.
+            self.FORBIDDEN_STATE / worktree.WORKTREES_DIRNAME,
+            self.FORBIDDEN_STATE / worktree.WORKTREES_DIRNAME / self.PROJECT,
+            # Deeper than a task directory is not a worktree either.
+            self.production_worktree() / "nested",
+            Path(sandbox.NEVER_BIND[3]),                      # .../secrets
+            Path(sandbox.NEVER_BIND[3]) / "token",
+            Path(sandbox.NEVER_BIND[0]),                      # the canonical repo
+            Path(sandbox.NEVER_BIND[1]) / "a",                # a live A/B slot
+        ):
+            with self.subTest(path=str(attempt)):
+                # The never-bind rule itself, with no derivation in the way.
+                with self.assertRaises(sandbox.SandboxUnavailable):
+                    sandbox._assert_contained(self.smuggled_plan(attempt))
+                # And the front door refuses it too.
+                with self.assertRaises(sandbox.SandboxUnavailable):
+                    self.build(worktree_path=attempt)
+
+    def test_a_traversal_form_is_refused(self):
+        for attempt in (
+            self.FORBIDDEN_STATE / worktree.WORKTREES_DIRNAME / ".." / ".." / "secrets",
+            self.FORBIDDEN_STATE / worktree.WORKTREES_DIRNAME / self.PROJECT / "..",
+        ):
+            with self.subTest(path=str(attempt)):
+                self.assertFalse(sandbox._is_worker_worktree(attempt))
+
+    def test_the_recogniser_is_structural_not_the_argument(self):
+        """A caller-nominated directory cannot borrow the exception."""
+        self.assertTrue(
+            sandbox._is_worker_worktree(
+                f"/anywhere/{worktree.WORKTREES_DIRNAME}/alpha/task_01m0p36ca3wegn9jv9eb668v38"
+            )
+        )
+        for rejected in (
+            "/anywhere/alpha/task_01m0p36ca3wegn9jv9eb668v38",   # wrong dirname
+            f"/anywhere/{worktree.WORKTREES_DIRNAME}/alpha",     # no task
+            f"/anywhere/{worktree.WORKTREES_DIRNAME}/alpha/not-a-task-id",
+            f"/anywhere/{worktree.WORKTREES_DIRNAME}/UPPER/task_01m0p36ca3wegn9jv9eb668v38",
+        ):
+            self.assertFalse(sandbox._is_worker_worktree(rejected), rejected)
+
+    # -- C: identity. One dispatch cannot mount another's worktree --------
+
+    def test_another_projects_worktree_cannot_be_substituted(self):
+        other = self.production_worktree(project="other-project")
+        # Structurally a worktree — which is exactly why the identity check has
+        # to be the thing that stops it.
+        self.assertTrue(sandbox._is_worker_worktree(other))
+        with self.assertRaises(sandbox.SandboxUnavailable) as refused:
+            self.build(worktree_path=other)
+        self.assertIn("identity derives to", str(refused.exception))
+
+    def test_identity_is_required_and_has_no_default(self):
+        """No caller can build a worker plan without one."""
+        parameters = inspect.signature(sandbox.build_plan).parameters
+        for required in ("project_id", "task_id", "state_dir"):
+            self.assertIs(
+                parameters[required].default,
+                inspect.Parameter.empty,
+                f"{required} must not be optional",
+            )
+        with self.assertRaises(TypeError):
+            sandbox.build_plan(
+                worktree=self.production_worktree(),
+                cli_directory=Path("/usr"),
+                command=("/bin/true",),
+                session_config=session.config_directory(self.FORBIDDEN_STATE),
+            )
+
+    def test_a_structural_lookalike_is_not_enough_on_its_own(self):
+        """Recognition and authorisation are two questions with two answers."""
+        other = self.production_worktree(task="task_01m0p36ca3wegn9jv9eb668v38")
+        self.assertTrue(sandbox._is_worker_worktree(other))
+        with self.assertRaises(sandbox.SandboxUnavailable):
+            self.build(worktree_path=other)
+
+    def test_another_tasks_worktree_cannot_be_substituted(self):
+        other = self.production_worktree(task="task_01m0p36ca3wegn9jv9eb668v38")
+        self.assertTrue(sandbox._is_worker_worktree(other))
+        with self.assertRaises(sandbox.SandboxUnavailable):
+            self.build(worktree_path=other)
+
+    def test_a_worktree_from_another_state_root_cannot_be_substituted(self):
+        elsewhere = self.production_worktree(state_dir=Path("/tmp/other-state"))
+        with self.assertRaises(sandbox.SandboxUnavailable):
+            self.build(worktree_path=elsewhere)
+
+    def test_a_malformed_identity_is_refused_rather_than_derived(self):
+        with self.assertRaises(sandbox.SandboxUnavailable):
+            with unittest.mock.patch.object(
+                sandbox, "find_bwrap", return_value=self.STUB_BWRAP
+            ):
+                with unittest.mock.patch.object(Path, "is_dir", return_value=True):
+                    sandbox.build_plan(
+                        worktree=self.production_worktree(),
+                        cli_directory=Path("/usr"),
+                        command=("/bin/true",),
+                        session_config=session.config_directory(self.FORBIDDEN_STATE),
+                        project_id="../escape",
+                        task_id=self.TASK,
+                        state_dir=self.FORBIDDEN_STATE,
+                    )
+
+    def test_the_adapter_supplies_the_identity_it_could_have_omitted(self):
+        """The optional parameters are optional to tests, not to production."""
+        import inspect as _inspect
+
+        from cofferdam.workstation.tasks.adapters.claude_code_worker import adapter
+
+        source = _inspect.getsource(adapter.ClaudeCodeWorkerAdapter.start)
+        for required in ("project_id=context.project_id", "task_id=context.task_id",
+                         "state_dir=self._state_dir"):
+            self.assertIn(required, source, required)
 
 
 if __name__ == "__main__":  # pragma: no cover
