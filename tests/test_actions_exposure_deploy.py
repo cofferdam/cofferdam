@@ -18,12 +18,14 @@ being true, and it stops being true silently. That is what a test is for.
 
 from __future__ import annotations
 
+import os
 import re
 import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
-from typing import Dict, List
+from typing import Dict, List, Tuple
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 DEPLOY_ROOT = REPO_ROOT / "deploy"
@@ -104,6 +106,23 @@ _ENVIRONMENT_DEPENDENT = (
 )
 
 
+#: What `systemd-analyze` says when it could not start at all.
+#:
+#: **Never filtered, and that is the point.** These lines mean the verifier gave
+#: no opinion about the file it was handed, which is the one outcome that must
+#: not be mistaken for "verified clean" — the negative control below exists
+#: precisely to catch a verifier that has stopped verifying. Detected and raised
+#: as a harness failure instead, naming the environment fact.
+_MANAGER_UNAVAILABLE = (
+    "Failed to initialize manager",
+    "Failed to lookup RuntimeDirectory path",
+)
+
+
+class VerifierUnusable(RuntimeError):
+    """`systemd-analyze` ran but produced no verdict about the unit."""
+
+
 def _systemd_analyze_available() -> bool:
     try:
         probe = subprocess.run(
@@ -114,10 +133,52 @@ def _systemd_analyze_available() -> bool:
     return probe.returncode == 0
 
 
-def _systemd_verify_problems(unit: Path):
-    """Run `systemd-analyze verify` and return (structural problems, raw output).
+def _static_verify_environment(runtime_dir: str, home: str) -> Dict[str, str]:
+    """The whole environment the verifier runs in. Nothing is inherited.
 
-    Two filters, in this order, and the order matters.
+    Built explicitly rather than copied-and-patched so the verdict depends on
+    the unit file and nothing else. In particular ``DBUS_SESSION_BUS_ADDRESS``
+    is *absent*: a developer machine with a live user manager and a CI runner
+    without one must reach the same conclusion about the same bytes, or this
+    class of test is only as good as the machine that last ran it.
+    """
+    return {
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        # The fix. `--user` mode resolves the user runtime directory to work out
+        # its unit search paths and gives up if it cannot -- see the module note
+        # on `_systemd_verify_problems`. An empty directory of our own satisfies
+        # that lookup, and nothing is written into it that matters.
+        "XDG_RUNTIME_DIR": runtime_dir,
+        # `%h` resolves from this. Pointed at an empty directory on purpose: the
+        # shipped units name paths that only exist after installation, and a
+        # template that verifies only where it is already installed cannot be
+        # checked before installing it. Those absences are the classes
+        # `_ENVIRONMENT_DEPENDENT` already discards.
+        "HOME": home,
+        "LANG": "C.UTF-8",
+        "LC_ALL": "C.UTF-8",
+        "SYSTEMD_COLORS": "0",
+    }
+
+
+def _systemd_verify_problems(unit: Path) -> Tuple[List[str], str]:
+    """Statically verify one unit. Returns (structural problems, raw output).
+
+    **Static by construction: no running service manager is required, contacted
+    or exposed.** `systemd-analyze --user verify` parses unit files; the only
+    thing it wanted from the session was a path. Given no ``XDG_RUNTIME_DIR`` it
+    aborted at *"Failed to lookup RuntimeDirectory path"* before reading a
+    single line of the file, which is why this whole class of check could never
+    pass inside the worker's check sandbox — a namespace with no ``/run/user``.
+    Handing it a private empty directory removes that coupling without giving
+    anything access to the host's systemd: no ``/run/systemd``, no system bus,
+    no control socket, and no unit is loaded, started, stopped or reloaded.
+
+    Three filters, in this order, and the order matters.
+
+    **A verifier that could not run is an error, not a pass.** Checked first,
+    because both filters below drop lines, and a filter that runs over an empty
+    verdict would turn "nothing was checked" into "nothing was wrong".
 
     **Only lines naming this unit count.** `verify` loads the whole user unit
     tree to resolve dependencies and reports on anything it finds — on one
@@ -130,13 +191,28 @@ def _systemd_verify_problems(unit: Path):
     **Then drop the environment-dependent classes**, listed and justified in
     :data:`_ENVIRONMENT_DEPENDENT`.
     """
-    result = subprocess.run(
-        ["systemd-analyze", "--user", "verify", str(unit)],
-        capture_output=True,
-        text=True,
-        timeout=60,
-    )
-    combined = result.stdout + result.stderr
+    with tempfile.TemporaryDirectory(prefix="cfd-verify-") as scratch:
+        runtime_dir = Path(scratch) / "run"
+        home = Path(scratch) / "home"
+        runtime_dir.mkdir()
+        home.mkdir()
+        result = subprocess.run(
+            ["systemd-analyze", "--user", "verify", str(unit)],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            env=_static_verify_environment(str(runtime_dir), str(home)),
+        )
+        combined = result.stdout + result.stderr
+
+    for marker in _MANAGER_UNAVAILABLE:
+        if marker in combined:
+            raise VerifierUnusable(
+                "systemd-analyze gave no verdict about "
+                f"{unit.name}; it reported {marker!r}. That is a broken "
+                "verification harness, not a clean unit:\n" + combined
+            )
+
     problems = []
     for line in combined.splitlines():
         line = line.strip()
