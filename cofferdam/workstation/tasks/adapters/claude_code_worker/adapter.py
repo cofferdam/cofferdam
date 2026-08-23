@@ -260,6 +260,12 @@ class ClaudeCodeWorkerAdapter(TaskAdapter):
                     )
                 ),
                 session_config=session_config,
+                # The dispatch's identity, so containment can re-derive the
+                # worktree instead of trusting the path just prepared above.
+                # Every one of these came from Task Core, not from a caller.
+                project_id=context.project_id,
+                task_id=context.task_id,
+                state_dir=self._state_dir,
             )
         except sandbox.SandboxUnavailable as exc:
             raise AdapterRefusal(

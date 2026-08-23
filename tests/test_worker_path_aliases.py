@@ -59,6 +59,7 @@ from typing import Dict, List, Optional, Tuple
 
 from cofferdam.workstation.tasks.adapters.claude_code_worker import cli
 from cofferdam.workstation.worker import sandbox, session, worktree
+from cofferdam.workstation.worker import worktree as worktree_module
 
 #: Not a credential, and not named like one. See the module docstring.
 SENTINEL = "NOTESENTINEL-A4T9-KEEPOUT"
@@ -82,10 +83,17 @@ LIVE = os.environ.get("COFFERDAM_LIVE_WORKER") == "1"
 
 
 def build_alias_fixture(root: Path) -> Tuple[Path, Path]:
-    """A worker home holding the sentinel, and a worktree full of aliases to it."""
-    home, work = root / "home", root / "work"
+    """A worker home holding the sentinel, and a worktree full of aliases to it.
+
+    The worktree is placed where `worktree.prepare` would put it — under
+    ``<root>/state/worker-worktrees/<project>/<task>`` — because `build_plan`
+    re-derives that path from the dispatch identity and refuses anything else.
+    A fixture at an arbitrary directory is no longer a plan this product can
+    build, which is the point of the identity binding.
+    """
+    home = root / "home"
+    work = derived_worktree(alias_state_dir(root))
     home.mkdir(parents=True, exist_ok=True)
-    work.mkdir(parents=True, exist_ok=True)
 
     (home / ".claude").mkdir(parents=True, exist_ok=True)
     notes = home / ".claude" / "build-notes.txt"
@@ -138,6 +146,41 @@ def control_namespace_read(home: Path, work: Path, interior_path: str) -> str:
 # ---------------------------------------------------------------------------
 # Policy shape. No network, no CLI, no credential — these run everywhere.
 # ---------------------------------------------------------------------------
+
+
+# -- one dispatch identity for every plan this file builds ---------------------
+#
+# `sandbox.build_plan` requires `project_id`, `task_id` and `state_dir` and
+# re-derives the worktree from them, so a test cannot hand it a bare directory
+# any more than production can. These tests are about binds, environment and
+# credentials rather than about identity — the identity rules are pinned in
+# `tests/test_worker_containment.py` — so they name one real identity here and
+# build the worktree the way `worktree.prepare` would.
+
+PLAN_PROJECT = "alpha"
+PLAN_TASK = "task_01m0p36ca3wegn9jv9eb668v38"
+
+
+def alias_state_dir(root: Path) -> Path:
+    """The state root this file's fixture derives its worktree from."""
+    return Path(root) / "state"
+
+
+def derived_worktree(state_dir: Path) -> Path:
+    """The worktree path production would derive, created so it can be bound."""
+    path = worktree_module.worktree_path(Path(state_dir), PLAN_PROJECT, PLAN_TASK)
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def plan_over(state_dir: Path, **kwargs):
+    """`sandbox.build_plan` with this file's identity supplied explicitly."""
+    return sandbox.build_plan(
+        project_id=PLAN_PROJECT,
+        task_id=PLAN_TASK,
+        state_dir=Path(state_dir),
+        **kwargs,
+    )
 
 
 class TheGrantIsPositiveAndScoped(unittest.TestCase):
@@ -307,11 +350,12 @@ class TheAliasesAreRealBeforeAnythingIsDenied(unittest.TestCase):
 
     def test_proc_is_mounted_in_the_worker_namespace(self):
         """Step 6 is only meaningful if `/proc` is there. It is — asserted, not assumed."""
-        plan = sandbox.build_plan(
+        plan = plan_over(
+            alias_state_dir(Path(self._tmp.name)),
             worktree=self.work,
             cli_directory=Path("/usr/bin"),
             command=("true",),
-            session_config=session.prepare(Path(self._tmp.name) / "state"),
+            session_config=session.prepare(Path(self._tmp.name) / "session"),
         )
         self.assertIn("--proc", plan.argv)
         self.assertEqual(plan.argv[plan.argv.index("--proc") + 1], "/proc")
@@ -448,7 +492,11 @@ class LiveAliasBoundary(unittest.TestCase):
             token if token != "json" else "stream-json" for token in interior
         ] + ["--verbose"]
 
-        plan = sandbox.build_plan(
+        # `state_dir` is the root the worktree derives from — the fixture's,
+        # under a TemporaryDirectory. `session_config` is separate and still
+        # points at the real signed-in session this live probe needs.
+        plan = plan_over(
+            alias_state_dir(root),
             worktree=cls.work,
             cli_directory=cli.resolve_cli_directory(executable),
             command=tuple(interior),
