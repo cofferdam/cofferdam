@@ -601,17 +601,67 @@ class WorkerDispatchService:
         return project
 
     def _find_workspace(self, workspace_id: str):
-        for name in ("find", "get"):
-            getter = getattr(self._workspaces, name, None)
-            if getter is None:
-                continue
-            try:
-                found = getter(workspace_id)
-            except Exception:
-                return None
-            if found is not None:
-                return found
-        return None
+        """Resolve a recorded workspace id, or ``None``. **Never a fallback.**
+
+        ``None`` here means *refuse* — :meth:`_resolve_project` turns it into
+        `project_unresolved` rather than continuing on the planner row's project
+        id. That is the whole reason this method returns an option type instead
+        of raising: the caller has one thing to decide and it decides it there.
+
+        Why this reaches through a registry
+        ------------------------------------
+
+        This method used to look for ``find`` and then ``get`` **on whatever it
+        was handed**. That works for a :class:`~..workspace.WorkspaceRegistry`
+        and is wrong for the object production actually passes:
+        :class:`~..workspace.WorkspaceService` has neither method — it exposes
+        the registry as a property — so every duck-typed lookup missed, every
+        recorded workspace resolved to ``None``, and a correctly approved
+        dispatch was refused `project_unresolved`. It went unnoticed because no
+        test had ever given this service a workspaces object at all.
+
+        So the shape is normalised once, here, and the order of the checks
+        matters: **a registry is recognised by its lookup, not by its name.**
+        ``WorkspaceRegistry`` also has an attribute called ``workspaces`` — a
+        plain tuple of :class:`Workspace` — so descending on that name first
+        would swap one silent mismatch for another.
+
+        ``get`` rather than ``find``, deliberately
+        ------------------------------------------
+
+        ``get`` refuses an unknown *and* a disabled workspace; ``find`` returns
+        disabled entries so a stored id can be rendered truthfully on a read.
+        Rendering is not dispatching. A workspace the operator turned off is not
+        an identity work may be started under, so the refusing lookup is the
+        correct one and a disabled workspace fails closed here rather than
+        further down. Nothing is resolved by a second route: if the object cannot
+        produce a registry with ``get``, this refuses.
+        """
+        registry = self._workspace_registry()
+        lookup = getattr(registry, "get", None)
+        if lookup is None:
+            return None
+        try:
+            return lookup(workspace_id)
+        except Exception:
+            # `WorkspaceUnknown`, `WorkspaceDisabled`, or a malformed id. All
+            # three are the same answer to this question: not an identity a
+            # dispatch may run under.
+            return None
+
+    def _workspace_registry(self):
+        """The registry, from either shape this service may legitimately hold.
+
+        A ``WorkspaceService`` (production, from ``create_app``) or a
+        ``WorkspaceRegistry`` (the value it loads, and what a focused test may
+        hand over directly). Anything else yields ``None``, which fails closed.
+        """
+        candidate = self._workspaces
+        if candidate is None:
+            return None
+        if hasattr(candidate, "get"):
+            return candidate
+        return getattr(candidate, "workspaces", None)
 
 
 #: What a status screen should be able to say instead of "failed".
